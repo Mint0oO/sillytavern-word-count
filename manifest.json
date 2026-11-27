@@ -1,0 +1,13 @@
+{
+  "display_name": "字数统计",
+  "loading_order": 105,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Mint0oO",
+  "version": "1.0.0",
+  "homePage": "https://github.com/Mint0oO/sillytavern-word-count",
+  "minimum_client_version": "1.13.5",
+  "auto_update": false
+}
