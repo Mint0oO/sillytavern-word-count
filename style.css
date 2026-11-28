@@ -1,8 +1,8 @@
-/* Message avatar column word counter — matches native .tokenCounterDisplay rhythm */
+/* Message avatar column word counter & TPS — matches native .mes_timer / .tokenCounterDisplay rhythm */
+.mes .wc-tps,
 .mes .wc-counter {
-  cursor: pointer;
-  opacity: 0.72;
-  font-size: calc(var(--mainFontSize) * 0.85);
+  opacity: 0.7;
+  font-size: calc(var(--mainFontSize) * 0.9 * var(--wc-badge-scale, 1));
   font-weight: 600;
   text-align: center;
   line-height: 1.25;
@@ -14,17 +14,30 @@
   transition: opacity 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 
-.mes .wc-counter:hover,
-.mes .wc-counter:focus-visible {
+.mes .wc-tps {
+  cursor: default;
+}
+
+.mes .wc-counter {
+  cursor: pointer;
+}
+
+.mes .wc-counter.wc-static {
+  cursor: default;
+}
+
+.mes .wc-counter:not(.wc-static):hover,
+.mes .wc-counter:not(.wc-static):focus-visible {
   opacity: 1;
   background-color: color-mix(in srgb, currentColor 12%, transparent);
   outline: none;
 }
 
-.mes .wc-counter:focus-visible {
+.mes .wc-counter:not(.wc-static):focus-visible {
   box-shadow: 0 0 0 1px currentColor;
 }
 
+.mes .wc-tps.wc-live,
 .mes .wc-counter.wc-live {
   opacity: 0.95;
   color: var(--SmartThemeQuoteColor, #6ea8fe);
@@ -34,37 +47,30 @@
   opacity: 0.45;
 }
 
+.mes.smallSysMes .wc-tps,
 .mes.smallSysMes .wc-counter {
   display: none;
 }
 
-/* Bottom input composer live counter */
+/* Bottom input composer live counter — pinned inside bottom-right corner of #send_textarea */
 #wc-input-counter.wc-input-counter {
-  order: 3;
-  flex: 0 0 auto;
-  align-self: center;
-  cursor: pointer;
+  position: absolute;
+  right: 12px;
+  bottom: 2px;
+  z-index: 2;
+  pointer-events: none;
   user-select: none;
   white-space: nowrap;
-  font-size: calc(var(--mainFontSize) * 0.78);
+  font-size: clamp(10px, calc(var(--mainFontSize, 15px) * 0.72), 13px);
   font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-  padding: 3px 6px;
-  border-radius: 6px;
-  opacity: 0.78;
+  line-height: 1;
+  opacity: 0.62;
   color: var(--SmartThemeBodyColor, inherit);
-  transition: opacity 0.15s ease, background-color 0.15s ease;
+  transition: opacity 0.15s ease;
 }
 
 #wc-input-counter.wc-input-counter.is-empty {
-  opacity: 0.42;
-}
-
-#wc-input-counter.wc-input-counter:hover,
-#wc-input-counter.wc-input-counter:focus-visible {
-  opacity: 1;
-  background-color: color-mix(in srgb, currentColor 12%, transparent);
-  outline: none;
+  opacity: 0.36;
 }
 
 /* Detail breakdown popover */
@@ -309,8 +315,34 @@
   gap: 6px;
 }
 
-#wc-extension-settings .wc-exclude-list.wc-dimmed {
+#wc-extension-settings .wc-exclude-list.wc-dimmed,
+#wc-extension-settings .wc-check-row.wc-dimmed {
   opacity: 0.5;
+}
+
+#wc-extension-settings .wc-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#wc-extension-settings .wc-slider-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#wc-extension-settings .wc-slider-value {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+#wc-extension-settings .wc-range {
+  width: 100%;
+  margin: 2px 0 0;
+  cursor: pointer;
 }
 
 #wc-extension-settings .wc-exclude-empty {

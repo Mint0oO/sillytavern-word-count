@@ -1,8 +1,13 @@
 import {
   analyzeMessage,
+  calculateAverageTps,
+  calculateInstantTps,
   formatCompactBadge,
   formatCount,
+  formatInputBadge,
+  formatTpsBadge,
   summarizeChat,
+  toTimestampMs,
 } from './counter-engine.js';
 import {
   loadSettings,
@@ -12,6 +17,7 @@ import {
 import { createPopover } from './popover.js';
 
 const COUNTER_CLASS = 'wc-counter';
+const TPS_CLASS = 'wc-tps';
 const INPUT_COUNTER_ID = 'wc-input-counter';
 
 function messageIdFromEl(el) {
@@ -34,14 +40,48 @@ function init() {
   let drawerApi = null;
   let chatEl = null;
   let chatObserver = null;
+  let inputResizeObserver = null;
   let streamTimer = null;
   let latestStreamText = '';
   let isGenerating = false;
   const editTimers = new Map();
+  const fallbackTokenCounts = new Map();
+  const pendingTokenFetches = new Set();
+  const tokenFetchQueue = [];
+  let tokenQueueRunning = false;
+
+  const liveTps = {
+    mesId: -1,
+    startMs: NaN,
+    samples: [],
+    currentTps: null,
+    lastTokenCount: 0,
+    lastTextLen: -1,
+    inFlight: false,
+    intervalId: null,
+  };
 
   const getSettings = () => settings;
-
   const popover = createPopover({ getSettings });
+
+  function applyAppearanceSettings() {
+    const scale = (settings.badgeFontScale ?? 100) / 100;
+    document.documentElement.style.setProperty('--wc-badge-scale', String(scale));
+  }
+
+  function resetLiveTps() {
+    if (liveTps.intervalId) {
+      clearInterval(liveTps.intervalId);
+      liveTps.intervalId = null;
+    }
+    liveTps.mesId = -1;
+    liveTps.startMs = NaN;
+    liveTps.samples = [];
+    liveTps.currentTps = null;
+    liveTps.lastTokenCount = 0;
+    liveTps.lastTextLen = -1;
+    liveTps.inFlight = false;
+  }
 
   function getActiveStreamingMesId() {
     const ctx = getContext();
@@ -54,6 +94,95 @@ function init() {
       if (!ctx.chat[lastIdx]?.is_user) return lastIdx;
     }
     return -1;
+  }
+
+  async function sampleLiveTps(mesId) {
+    if (!settings.enabled || !settings.showTps || !settings.realtimeStreaming || !isGenerating) return;
+    if (liveTps.inFlight || !Number.isInteger(mesId) || mesId < 0) return;
+
+    const ctx = getContext();
+    const message = ctx.chat?.[mesId];
+    if (!message || message.is_user) return;
+    const sp = ctx.streamingProcessor;
+
+    if (liveTps.mesId !== mesId) {
+      liveTps.mesId = mesId;
+      liveTps.samples = [];
+      liveTps.currentTps = null;
+      liveTps.lastTokenCount = 0;
+      liveTps.lastTextLen = -1;
+
+      const createdMs = toTimestampMs(sp?.createdAt);
+      const ttft = Number(sp?.timeToFirstToken);
+      const startedMs = toTimestampMs(sp?.timeStarted ?? message.gen_started);
+      liveTps.startMs = (Number.isFinite(createdMs) && Number.isFinite(ttft) && ttft > 0)
+        ? createdMs + ttft
+        : (Number.isFinite(startedMs) ? startedMs : Date.now());
+    }
+
+    const reasoning = sp?.reasoningHandler?.reasoning ?? message.extra?.reasoning ?? '';
+    const rawMes = message.mes || latestStreamText || '';
+    const fullText = `${reasoning}${rawMes}`;
+    if (!fullText || fullText === '...') return;
+
+    const now = Date.now();
+    if (fullText.length === liveTps.lastTextLen) {
+      if (liveTps.lastTokenCount > 0) {
+        liveTps.samples.push({ t: now, tokens: liveTps.lastTokenCount });
+        if (liveTps.samples.length > 24) {
+          liveTps.samples = liveTps.samples.filter(s => now - s.t <= 6000);
+        }
+        liveTps.currentTps = calculateInstantTps(liveTps.samples, {
+          nowMs: now,
+          startMs: liveTps.startMs,
+        });
+        renderMessageById(mesId);
+      }
+      return;
+    }
+
+    if (typeof ctx.getTokenCountAsync !== 'function') return;
+
+    liveTps.inFlight = true;
+    try {
+      const tokens = await ctx.getTokenCountAsync(fullText, 0);
+      if (!isGenerating || liveTps.mesId !== mesId) return;
+      if (Number.isFinite(tokens) && tokens > 0) {
+        const sampledAt = Date.now();
+        liveTps.lastTokenCount = tokens;
+        liveTps.lastTextLen = fullText.length;
+        liveTps.samples.push({ t: sampledAt, tokens });
+        if (liveTps.samples.length > 24) {
+          liveTps.samples = liveTps.samples.filter(s => sampledAt - s.t <= 6000);
+        }
+        liveTps.currentTps = calculateInstantTps(liveTps.samples, {
+          nowMs: sampledAt,
+          startMs: liveTps.startMs,
+        });
+        renderMessageById(mesId);
+      }
+    } catch {
+      // Ignore transient tokenizer errors during streaming.
+    } finally {
+      liveTps.inFlight = false;
+    }
+  }
+
+  function ensureLiveTpsPolling(mesId) {
+    if (!settings.enabled || !settings.showTps || !settings.realtimeStreaming) return;
+    if (mesId >= 0 && liveTps.samples.length === 0) {
+      sampleLiveTps(mesId);
+    }
+    if (!liveTps.intervalId) {
+      liveTps.intervalId = setInterval(() => {
+        if (!isGenerating || !settings.enabled || !settings.showTps || !settings.realtimeStreaming) {
+          resetLiveTps();
+          return;
+        }
+        const activeId = getActiveStreamingMesId();
+        if (activeId >= 0) sampleLiveTps(activeId);
+      }, 900);
+    }
   }
 
   function readLiveMessage(mesId, mesEl) {
@@ -101,17 +230,126 @@ function init() {
     };
   }
 
+  function clearTokenFallbacks() {
+    tokenFetchQueue.length = 0;
+    pendingTokenFetches.clear();
+    fallbackTokenCounts.clear();
+  }
+
+  async function drainTokenFetchQueue() {
+    tokenQueueRunning = true;
+    try {
+      while (tokenFetchQueue.length > 0) {
+        const item = tokenFetchQueue.shift();
+        const ctx = getContext();
+        if (!settings.enabled || !settings.showTps || typeof ctx.getTokenCountAsync !== 'function') {
+          pendingTokenFetches.delete(item.key);
+          continue;
+        }
+        const msg = ctx.chat?.[item.mesId];
+        if (!msg || msg.is_user) {
+          pendingTokenFetches.delete(item.key);
+          continue;
+        }
+        const currentSig = `${(msg.mes ?? '').length}:${(msg.extra?.reasoning ?? '').length}`;
+        if (currentSig !== item.sig) {
+          pendingTokenFetches.delete(item.key);
+          continue;
+        }
+        try {
+          const tokens = await ctx.getTokenCountAsync(item.fullText, 0);
+          if (Number.isFinite(tokens) && tokens > 0) {
+            fallbackTokenCounts.set(item.mesId, { sig: item.sig, tokens });
+            renderMessageById(item.mesId);
+          }
+        } catch {
+          // Ignore transient tokenizer errors.
+        } finally {
+          pendingTokenFetches.delete(item.key);
+        }
+      }
+    } finally {
+      tokenQueueRunning = false;
+    }
+  }
+
+  function enqueueTokenFallback(mesId, sig, fullText) {
+    const cached = fallbackTokenCounts.get(mesId);
+    if (cached && cached.sig === sig) return;
+    const key = `${mesId}:${sig}`;
+    if (pendingTokenFetches.has(key)) return;
+    pendingTokenFetches.add(key);
+    tokenFetchQueue.push({ mesId, sig, fullText, key });
+    if (!tokenQueueRunning) {
+      drainTokenFetchQueue();
+    }
+  }
+
+  function resolveMessageTps(mesId, live, tokenEl) {
+    if (!settings.showTps || live.isUser) return null;
+
+    if (live.streaming && settings.realtimeStreaming && liveTps.mesId === mesId && Number.isFinite(liveTps.currentTps)) {
+      return {
+        tps: liveTps.currentTps,
+        tokens: liveTps.lastTokenCount,
+        seconds: null,
+        isLive: true,
+        ttftMs: NaN,
+      };
+    }
+
+    const msg = live.message;
+    const swipeInfo = Array.isArray(msg.swipe_info) ? msg.swipe_info[msg.swipe_id] : null;
+    const genStarted = msg.gen_started ?? swipeInfo?.gen_started;
+    const genFinished = msg.gen_finished ?? swipeInfo?.gen_finished;
+    if (!genStarted || !genFinished) return null;
+
+    let tokenCount = Number(msg.extra?.token_count);
+    if (!Number.isFinite(tokenCount) || tokenCount <= 0) {
+      tokenCount = Number(swipeInfo?.extra?.token_count);
+    }
+    if ((!Number.isFinite(tokenCount) || tokenCount <= 0) && tokenEl) {
+      const domMatch = tokenEl.textContent?.trim().match(/^(\d+)\s*t$/i);
+      if (domMatch) tokenCount = Number(domMatch[1]);
+    }
+
+    const sig = `${(msg.mes ?? '').length}:${(msg.extra?.reasoning ?? '').length}`;
+    if (!Number.isFinite(tokenCount) || tokenCount <= 0) {
+      const cached = fallbackTokenCounts.get(mesId);
+      if (cached && cached.sig === sig) {
+        tokenCount = cached.tokens;
+      }
+    }
+
+    if (!Number.isFinite(tokenCount) || tokenCount <= 0) {
+      if (!live.streaming) {
+        const fullText = `${msg.extra?.reasoning ?? ''}${msg.mes ?? ''}`;
+        if (fullText) enqueueTokenFallback(mesId, sig, fullText);
+      }
+      return null;
+    }
+
+    const avg = calculateAverageTps({
+      tokenCount,
+      genStarted,
+      genFinished,
+    });
+    if (!avg) return null;
+    const ttftMs = Number(msg.extra?.time_to_first_token ?? swipeInfo?.extra?.time_to_first_token);
+    return { ...avg, isLive: false, ttftMs };
+  }
+
   function buildPopoverPayload(mesId, mesEl, anchorEl) {
     const live = readLiveMessage(mesId, mesEl);
-    if (!live) return null;
+    if (!live || live.isUser) return null;
     const analysis = analyzeMessage(live.rawMes, {
       reasoning: live.reasoning,
-      isUser: live.isUser,
+      isUser: false,
       streaming: live.streaming,
       settings,
     });
     const ctx = getContext();
-    const name = live.message.name || (live.isUser ? (ctx.name1 || '我') : (ctx.name2 || 'AI'));
+    const name = live.message.name || (ctx.name2 || 'AI');
     const chatSummary = settings.showChatTotalsInPopover ? summarizeChat(ctx.chat, settings) : null;
     return {
       key: `mes:${mesId}`,
@@ -120,29 +358,6 @@ function init() {
       analysis,
       chatSummary,
       isLive: live.isLive,
-      isDraft: false,
-    };
-  }
-
-  function buildDraftPopoverPayload(anchorEl) {
-    const textarea = document.getElementById('send_textarea');
-    const draft = textarea instanceof HTMLTextAreaElement ? textarea.value : '';
-    const analysis = analyzeMessage(draft, {
-      reasoning: '',
-      isUser: true,
-      streaming: false,
-      settings,
-    });
-    const ctx = getContext();
-    const chatSummary = settings.showChatTotalsInPopover ? summarizeChat(ctx.chat, settings) : null;
-    return {
-      key: 'draft',
-      anchorEl,
-      title: '当前输入框草稿',
-      analysis,
-      chatSummary,
-      isLive: true,
-      isDraft: true,
     };
   }
 
@@ -153,17 +368,14 @@ function init() {
       popover.close();
       return;
     }
-    if (key === 'draft') {
-      const el = document.getElementById(INPUT_COUNTER_ID);
-      if (!el) { popover.close(); return; }
-      popover.update(buildDraftPopoverPayload(el));
-      return;
-    }
     if (typeof key === 'string' && key.startsWith('mes:')) {
       const mesId = Number(key.slice(4));
       const mesEl = chatEl?.querySelector(`.mes[mesid="${mesId}"]`);
       const badge = mesEl?.querySelector(`.${COUNTER_CLASS}`);
-      if (!mesEl || !badge) { popover.close(); return; }
+      if (!mesEl || !badge || badge.classList.contains('wc-static')) {
+        popover.close();
+        return;
+      }
       const payload = buildPopoverPayload(mesId, mesEl, badge);
       if (payload) popover.update(payload);
       else popover.close();
@@ -172,33 +384,78 @@ function init() {
 
   function renderMessageCounter(mesEl) {
     if (!(mesEl instanceof HTMLElement) || !mesEl.matches('.mes')) return;
-    const existing = mesEl.querySelector(`.${COUNTER_CLASS}`);
+    const existingCounter = mesEl.querySelector(`.${COUNTER_CLASS}`);
+    const existingTps = mesEl.querySelector(`.${TPS_CLASS}`);
 
     if (!settings.enabled || mesEl.classList.contains('smallSysMes')) {
-      existing?.remove();
+      existingCounter?.remove();
+      existingTps?.remove();
       return;
     }
 
     const mesId = messageIdFromEl(mesEl);
     if (mesId < 0) {
-      existing?.remove();
+      existingCounter?.remove();
+      existingTps?.remove();
       return;
     }
 
     const live = readLiveMessage(mesId, mesEl);
     if (!live) {
-      existing?.remove();
+      existingCounter?.remove();
+      existingTps?.remove();
       return;
     }
 
     if ((live.isUser && !settings.showUser) || (!live.isUser && !settings.showAi)) {
-      existing?.remove();
+      existingCounter?.remove();
+      existingTps?.remove();
       return;
     }
 
     const avatarWrapper = mesEl.querySelector('.mesAvatarWrapper');
     if (!avatarWrapper) return;
 
+    const tokenEl = avatarWrapper.querySelector('.tokenCounterDisplay');
+
+    // 1. Render optional TPS line directly beneath native token count (t).
+    const tpsInfo = resolveMessageTps(mesId, live, tokenEl);
+    let tpsEl = existingTps;
+    if (tpsInfo) {
+      if (!tpsEl) {
+        tpsEl = document.createElement('div');
+        tpsEl.className = TPS_CLASS;
+      }
+      if (tokenEl) {
+        if (tokenEl.nextElementSibling !== tpsEl) tokenEl.after(tpsEl);
+      } else if (tpsEl.parentElement !== avatarWrapper) {
+        avatarWrapper.append(tpsEl);
+      }
+
+      const tpsText = formatTpsBadge(tpsInfo.tps);
+      if (tpsEl.textContent !== tpsText) {
+        tpsEl.textContent = tpsText;
+      }
+      tpsEl.classList.toggle('wc-live', tpsInfo.isLive);
+
+      let tpsTooltip;
+      if (tpsInfo.isLive) {
+        tpsTooltip = `实时生成速率（瞬时）：${tpsInfo.tps.toFixed(1)} t/s`;
+      } else {
+        const ttftPart = Number.isFinite(tpsInfo.ttftMs) && tpsInfo.ttftMs > 0
+          ? ` · 首字 ${(tpsInfo.ttftMs / 1000).toFixed(1)}s`
+          : '';
+        tpsTooltip = `平均生成速率：${tpsInfo.tps.toFixed(1)} t/s（${formatCount(tpsInfo.tokens)}t / ${tpsInfo.seconds.toFixed(1)}s${ttftPart}）`;
+      }
+      if (tpsEl.title !== tpsTooltip) {
+        tpsEl.title = tpsTooltip;
+      }
+    } else if (tpsEl) {
+      tpsEl.remove();
+      tpsEl = null;
+    }
+
+    // 2. Render word count beneath TPS (or directly beneath t when TPS is off/absent).
     const analysis = analyzeMessage(live.rawMes, {
       reasoning: live.reasoning,
       isUser: live.isUser,
@@ -206,15 +463,17 @@ function init() {
       settings,
     });
 
-    let badge = existing;
+    let badge = existingCounter;
     if (!badge) {
       badge = document.createElement('div');
       badge.className = COUNTER_CLASS;
-      badge.setAttribute('role', 'button');
-      badge.tabIndex = 0;
-      const tokenEl = avatarWrapper.querySelector('.tokenCounterDisplay');
-      if (tokenEl) tokenEl.after(badge);
-      else avatarWrapper.append(badge);
+    }
+
+    const anchor = tpsEl ?? tokenEl;
+    if (anchor) {
+      if (anchor.nextElementSibling !== badge) anchor.after(badge);
+    } else if (badge.parentElement !== avatarWrapper) {
+      avatarWrapper.append(badge);
     }
 
     const text = formatCompactBadge(analysis.primary.count);
@@ -223,16 +482,31 @@ function init() {
     }
     badge.classList.toggle('wc-live', live.isLive);
     badge.classList.toggle('wc-zero', analysis.primary.source === 'missing_zero');
+    badge.classList.toggle('wc-static', live.isUser);
 
-    const tooltip = `${analysis.primary.label}：${formatCount(analysis.primary.count)} 字（总计 ${formatCount(analysis.total.count)} 字 · 点击查看明细）`;
-    if (badge.title !== tooltip) {
-      badge.title = tooltip;
-      badge.setAttribute('aria-label', tooltip);
+    if (live.isUser) {
+      badge.removeAttribute('role');
+      badge.removeAttribute('tabindex');
+      badge.removeAttribute('aria-label');
+      const userTooltip = `${analysis.primary.label}：${formatCount(analysis.primary.count)} 字`;
+      if (badge.title !== userTooltip) badge.title = userTooltip;
+    } else {
+      badge.setAttribute('role', 'button');
+      badge.tabIndex = 0;
+      const aiTooltip = `${analysis.primary.label}：${formatCount(analysis.primary.count)} 字（总计 ${formatCount(analysis.total.count)} 字 · 点击查看明细）`;
+      if (badge.title !== aiTooltip) {
+        badge.title = aiTooltip;
+        badge.setAttribute('aria-label', aiTooltip);
+      }
     }
 
     if (popover.isOpen() && popover.getKey() === `mes:${mesId}`) {
-      const payload = buildPopoverPayload(mesId, mesEl, badge);
-      if (payload) popover.update(payload);
+      if (live.isUser) {
+        popover.close();
+      } else {
+        const payload = buildPopoverPayload(mesId, mesEl, badge);
+        if (payload) popover.update(payload);
+      }
     }
   }
 
@@ -247,8 +521,28 @@ function init() {
     if (mesEl) renderMessageCounter(mesEl);
   }
 
-  // --- Bottom Input Composer Live Counter ---
+  // --- Bottom Input Composer Live Counter (bottom-right corner of #send_textarea, non-clickable, digits only) ---
   let composerWired = false;
+
+  function positionInputCounter() {
+    const badge = document.getElementById(INPUT_COUNTER_ID);
+    const form = document.getElementById('nonQRFormItems');
+    const textarea = document.getElementById('send_textarea');
+    if (!badge || !form || !(textarea instanceof HTMLTextAreaElement)) return;
+
+    const formRect = form.getBoundingClientRect();
+    const taRect = textarea.getBoundingClientRect();
+    if (!formRect.width || !taRect.width) return;
+
+    const scrollbarWidth = Math.max(0, textarea.offsetWidth - textarea.clientWidth);
+    const insetRight = Math.max(12, scrollbarWidth + 6);
+    const right = Math.max(0, formRect.right - taRect.right) + insetRight;
+    const bottom = Math.max(0, formRect.bottom - taRect.bottom) + 3;
+
+    badge.style.right = `${Math.round(right)}px`;
+    badge.style.bottom = `${Math.round(bottom)}px`;
+  }
+
   function renderInputCounter() {
     const existing = document.getElementById(INPUT_COUNTER_ID);
     const form = document.getElementById('nonQRFormItems');
@@ -257,8 +551,11 @@ function init() {
 
     if (!settings.enabled || !settings.showInputCounter) {
       existing?.remove();
-      if (popover.isOpen() && popover.getKey() === 'draft') popover.close();
       return;
+    }
+
+    if (getComputedStyle(form).position === 'static') {
+      form.style.position = 'relative';
     }
 
     let badge = existing;
@@ -266,28 +563,8 @@ function init() {
       badge = document.createElement('span');
       badge.id = INPUT_COUNTER_ID;
       badge.className = 'wc-input-counter';
-      badge.setAttribute('role', 'button');
-      badge.tabIndex = 0;
-      const rightForm = document.getElementById('rightSendForm');
-      if (rightForm && rightForm.parentElement === form) {
-        rightForm.before(badge);
-      } else {
-        textarea.after(badge);
-      }
-      badge.addEventListener('click', event => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (popover.isOpen() && popover.getKey() === 'draft') {
-          popover.close();
-        } else {
-          popover.open(buildDraftPopoverPayload(badge));
-        }
-      });
-      badge.addEventListener('keydown', event => {
-        if (event.key !== 'Enter' && event.key !== ' ') return;
-        event.preventDefault();
-        badge.click();
-      });
+      badge.setAttribute('aria-hidden', 'true');
+      form.append(badge);
     }
 
     const analysis = analyzeMessage(textarea.value, {
@@ -296,24 +573,19 @@ function init() {
       streaming: false,
       settings,
     });
-    const text = formatCompactBadge(analysis.primary.count);
+    const text = formatInputBadge(analysis.primary.count);
     if (badge.textContent !== text) {
       badge.textContent = text;
     }
     badge.classList.toggle('is-empty', analysis.primary.count === 0);
-    const tooltip = `当前输入：${formatCount(analysis.primary.count)} 字（点击查看统计）`;
-    if (badge.title !== tooltip) {
-      badge.title = tooltip;
-      badge.setAttribute('aria-label', tooltip);
-    }
-
-    if (popover.isOpen() && popover.getKey() === 'draft') {
-      popover.update(buildDraftPopoverPayload(badge));
-    }
+    positionInputCounter();
 
     if (!composerWired) {
       composerWired = true;
-      const schedule = () => renderInputCounter();
+      const schedule = () => {
+        renderInputCounter();
+        requestAnimationFrame(positionInputCounter);
+      };
       textarea.addEventListener('input', schedule);
       textarea.addEventListener('change', schedule);
       textarea.addEventListener('paste', () => setTimeout(schedule, 0));
@@ -325,11 +597,22 @@ function init() {
         setTimeout(schedule, 30);
         setTimeout(schedule, 180);
       });
+
+      if (typeof ResizeObserver === 'function') {
+        inputResizeObserver = new ResizeObserver(() => positionInputCounter());
+        inputResizeObserver.observe(textarea);
+        inputResizeObserver.observe(form);
+      }
+      window.addEventListener('resize', positionInputCounter, { passive: true });
     }
   }
 
   function updateSettings(next) {
     settings = persistSettings(getContext, next);
+    applyAppearanceSettings();
+    if (!settings.showTps || !settings.enabled || !settings.realtimeStreaming) {
+      resetLiveTps();
+    }
     drawerApi?.syncDrawer();
     renderAllMessages();
     renderInputCounter();
@@ -338,6 +621,7 @@ function init() {
 
   // --- Chat DOM Attachment & Interaction ---
   function activateBadge(badge) {
+    if (badge.classList.contains('wc-static')) return;
     const mesEl = badge.closest('.mes');
     const mesId = messageIdFromEl(mesEl);
     if (mesId < 0) return;
@@ -368,7 +652,7 @@ function init() {
 
     chatEl.addEventListener('click', event => {
       const badge = event.target.closest?.(`.${COUNTER_CLASS}`);
-      if (badge && chatEl.contains(badge)) {
+      if (badge && chatEl.contains(badge) && !badge.classList.contains('wc-static')) {
         event.preventDefault();
         event.stopPropagation();
         activateBadge(badge);
@@ -387,7 +671,7 @@ function init() {
     chatEl.addEventListener('keydown', event => {
       if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return;
       const badge = event.target.closest?.(`.${COUNTER_CLASS}`);
-      if (!badge || !chatEl.contains(badge)) return;
+      if (!badge || !chatEl.contains(badge) || badge.classList.contains('wc-static')) return;
       event.preventDefault();
       event.stopPropagation();
       activateBadge(badge);
@@ -405,7 +689,7 @@ function init() {
     chatObserver = new MutationObserver(records => {
       const toRefresh = new Set();
       for (const record of records) {
-        if (record.target instanceof Element && record.target.closest(`.${COUNTER_CLASS}`)) {
+        if (record.target instanceof Element && record.target.closest(`.${COUNTER_CLASS}, .${TPS_CLASS}`)) {
           continue;
         }
         if (record.type === 'attributes') {
@@ -416,7 +700,7 @@ function init() {
         }
         for (const node of record.addedNodes) {
           if (!(node instanceof Element)) continue;
-          if (node.classList.contains(COUNTER_CLASS)) continue;
+          if (node.classList.contains(COUNTER_CLASS) || node.classList.contains(TPS_CLASS)) continue;
           if (node.matches('.mes')) toRefresh.add(node);
           node.querySelectorAll?.('.mes').forEach(m => toRefresh.add(m));
           if (node.classList.contains('edit_textarea') || node.classList.contains('reasoning_edit_textarea')) {
@@ -461,6 +745,8 @@ function init() {
     on(eventTypes.CHAT_CHANGED, () => {
       isGenerating = false;
       latestStreamText = '';
+      resetLiveTps();
+      clearTokenFallbacks();
       popover.close();
       renderAllMessages();
       renderInputCounter();
@@ -472,6 +758,7 @@ function init() {
 
     on(eventTypes.MORE_MESSAGES_LOADED, () => renderAllMessages());
     on(eventTypes.MESSAGE_DELETED, () => {
+      clearTokenFallbacks();
       popover.close();
       setTimeout(renderAllMessages, 20);
     });
@@ -499,12 +786,17 @@ function init() {
     on(eventTypes.GENERATION_STARTED, () => {
       isGenerating = true;
       latestStreamText = '';
+      resetLiveTps();
     });
 
     on(eventTypes.STREAM_TOKEN_RECEIVED, text => {
       isGenerating = true;
       if (typeof text === 'string') latestStreamText = text;
       if (!settings.enabled || !settings.realtimeStreaming) return;
+      const activeId = getActiveStreamingMesId();
+      if (settings.showTps && activeId >= 0) {
+        ensureLiveTpsPolling(activeId);
+      }
       if (streamTimer) return;
       streamTimer = setTimeout(() => {
         streamTimer = null;
@@ -513,30 +805,57 @@ function init() {
       }, 150);
     });
 
-    const finishGeneration = mesId => {
+    const finishGeneration = (mesId, { allowTokenFallback = true } = {}) => {
+      const ctxNow = getContext();
+      const chatLen = ctxNow.chat?.length ?? 0;
+      const parsedId = Number(mesId);
+      const resolvedId = (Number.isInteger(parsedId) && parsedId >= 0 && parsedId < chatLen)
+        ? parsedId
+        : chatLen - 1;
+
+      const sampledTokens = (liveTps.mesId === resolvedId && liveTps.lastTokenCount > 0)
+        ? liveTps.lastTokenCount
+        : 0;
+
       isGenerating = false;
       latestStreamText = '';
+      resetLiveTps();
       if (streamTimer) {
         clearTimeout(streamTimer);
         streamTimer = null;
       }
-      const id = Number(mesId);
-      if (Number.isInteger(id) && id >= 0) {
-        renderMessageById(id);
-      } else {
-        const lastId = (getContext().chat?.length ?? 0) - 1;
-        if (lastId >= 0) renderMessageById(lastId);
+
+      if (resolvedId >= 0) {
+        const msg = ctxNow.chat?.[resolvedId];
+        if (allowTokenFallback && msg && !msg.is_user && settings.showTps && !(Number(msg.extra?.token_count) > 0)) {
+          const fullText = `${msg.extra?.reasoning ?? ''}${msg.mes ?? ''}`;
+          const sig = `${(msg.mes ?? '').length}:${(msg.extra?.reasoning ?? '').length}`;
+          if (sampledTokens > 0) {
+            fallbackTokenCounts.set(resolvedId, { sig, tokens: sampledTokens });
+          }
+          if (fullText && typeof ctxNow.getTokenCountAsync === 'function' && msg.gen_started && msg.gen_finished) {
+            ctxNow.getTokenCountAsync(fullText, 0).then(tokens => {
+              if (Number.isFinite(tokens) && tokens > 0) {
+                fallbackTokenCounts.set(resolvedId, { sig, tokens });
+                renderMessageById(resolvedId);
+              }
+            }).catch(() => {});
+          }
+        }
+        renderMessageById(resolvedId);
       }
       refreshOpenPopover();
     };
 
-    on(eventTypes.MESSAGE_RECEIVED, finishGeneration);
-    on(eventTypes.CHARACTER_MESSAGE_RENDERED, finishGeneration);
-    on(eventTypes.GENERATION_ENDED, finishGeneration);
-    on(eventTypes.GENERATION_STOPPED, finishGeneration);
+    on(eventTypes.MESSAGE_RECEIVED, mesId => finishGeneration(mesId, { allowTokenFallback: true }));
+    on(eventTypes.CHARACTER_MESSAGE_RENDERED, mesId => finishGeneration(mesId, { allowTokenFallback: true }));
+    on(eventTypes.GENERATION_ENDED, mesId => finishGeneration(mesId, { allowTokenFallback: false }));
+    on(eventTypes.GENERATION_STOPPED, mesId => finishGeneration(mesId, { allowTokenFallback: true }));
   }
 
-  // Mount drawer, chat observer, composer counter, and events.
+  // Mount appearance vars, drawer, chat observer, composer counter, and events.
+  applyAppearanceSettings();
+
   const tryMountDrawer = () => {
     if (drawerApi) return true;
     drawerApi = mountSettingsDrawer({ getSettings, onUpdate: updateSettings });

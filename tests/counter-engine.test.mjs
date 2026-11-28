@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_SETTINGS,
   analyzeMessage,
+  calculateAverageTps,
+  calculateInstantTps,
   countText,
+  formatCompactBadge,
+  formatInputBadge,
+  formatTpsBadge,
+  normalizeSettings,
   parseTargetTags,
   summarizeChat,
 } from '../counter-engine.js';
@@ -149,19 +155,85 @@ test('user message ignores target tag by default, and AI fallback vs strict zero
   assert.equal(zeroRes.primary.source, 'missing_zero');
 });
 
-test('all 3 count modes and markdown stripping work accurately', () => {
+test('countUnit + includePunctuation + includeSpaces combinations and legacy countMode compatibility work accurately', () => {
   const sample = '**你好**，Hello world! [点击](https://example.com) 123';
-  const a = countText(sample, { countMode: 'non_whitespace', stripMarkdown: true });
-  const b = countText(sample, { countMode: 'letters_only', stripMarkdown: true });
-  const c = countText(sample, { countMode: 'cjk_word', stripMarkdown: true });
-
   // Cleaned: '你好，Hello world! 点击 123'
-  // nonWhitespace: 你好，Helloworld!点击123 -> 2+1+5+5+1+2+3 = 19
-  assert.equal(a.count, 19);
-  // lettersOnly: 你好Helloworld点击123 -> 2+5+5+2+3 = 17
-  assert.equal(b.count, 17);
-  // cjkWord: 你(1) 好(1) Hello(1) world(1) 点(1) 击(1) 123(1) = 7
-  assert.equal(c.count, 7);
+  const charPunctNoSpace = countText(sample, { countUnit: 'char', includePunctuation: true, includeSpaces: false, stripMarkdown: true });
+  const charPunctSpace = countText(sample, { countUnit: 'char', includePunctuation: true, includeSpaces: true, stripMarkdown: true });
+  const charNoPunctNoSpace = countText(sample, { countUnit: 'char', includePunctuation: false, includeSpaces: false, stripMarkdown: true });
+  const charNoPunctSpace = countText(sample, { countUnit: 'char', includePunctuation: false, includeSpaces: true, stripMarkdown: true });
+  const wordNoPunct = countText(sample, { countUnit: 'word', includePunctuation: false, includeSpaces: true, stripMarkdown: true });
+  const wordWithPunct = countText(sample, { countUnit: 'word', includePunctuation: true, includeSpaces: true, stripMarkdown: true });
+
+  // 你好，Helloworld!点击123 -> 2+1+5+5+1+2+3 = 19; spaces = 3 ('Hello world', '! 点击', '点击 123')
+  assert.equal(charPunctNoSpace.count, 19);
+  assert.equal(charPunctSpace.count, 22);
+  // 你好Helloworld点击123 -> 17; + 3 spaces = 20
+  assert.equal(charNoPunctNoSpace.count, 17);
+  assert.equal(charNoPunctSpace.count, 20);
+  // 你(1) 好(1) Hello(1) world(1) 点(1) 击(1) 123(1) = 7 (includeSpaces ignored in word mode)
+  assert.equal(wordNoPunct.count, 7);
+  // + '，'(1) + '!'(1) = 9
+  assert.equal(wordWithPunct.count, 9);
+
+  // Newlines are never counted as spaces in includeSpaces mode.
+  assert.equal(countText('Hello world\n第二行', { countUnit: 'char', includePunctuation: true, includeSpaces: true }).count, 14);
+
+  // Legacy settings migration preserves exact prior counts.
+  const migratedLetters = normalizeSettings({ countMode: 'letters_only' });
+  assert.equal(migratedLetters.countUnit, 'char');
+  assert.equal(migratedLetters.includePunctuation, false);
+  assert.equal(migratedLetters.includeSpaces, false);
+
+  const migratedWord = normalizeSettings({ countMode: 'cjk_word' });
+  assert.equal(migratedWord.countUnit, 'word');
+  assert.equal(migratedWord.includePunctuation, false);
+  assert.equal(migratedWord.includeSpaces, false);
+
+  // Legacy string countMode still works on countText.
+  assert.equal(countText(sample, { countMode: 'non_whitespace' }).count, 19);
+  assert.equal(countText(sample, { countMode: 'letters_only' }).count, 17);
+  assert.equal(countText(sample, { countMode: 'cjk_word' }).count, 7);
+});
+
+test('TPS calculations and badge formatters work cleanly', () => {
+  const avg = calculateAverageTps({
+    tokenCount: 3008,
+    genStarted: '2026-11-28T10:00:00.000Z',
+    genFinished: '2026-11-28T10:00:40.600Z',
+  });
+  assert.ok(avg);
+  assert.ok(Math.abs(avg.tps - 3008 / 40.6) < 0.01);
+  assert.equal(formatTpsBadge(avg.tps), '74.1t/s');
+  assert.equal(formatTpsBadge(128.4), '128t/s');
+
+  assert.equal(calculateAverageTps({ tokenCount: 0, genStarted: 1000, genFinished: 5000 }), null);
+  assert.equal(calculateAverageTps({ tokenCount: 100, genStarted: 1000, genFinished: 1010 }), null);
+
+  // Sliding-window instantaneous TPS
+  const instant = calculateInstantTps([
+    { t: 1000, tokens: 20 },
+    { t: 2000, tokens: 80 },
+    { t: 3000, tokens: 160 },
+  ], { nowMs: 3100, startMs: 0, windowMs: 2500 });
+  assert.ok(instant !== null && Math.abs(instant - 70) < 0.01);
+
+  // Stalled stream decays to 0
+  const stalled = calculateInstantTps([
+    { t: 1000, tokens: 50 },
+    { t: 3000, tokens: 50 },
+  ], { nowMs: 3100, startMs: 0, windowMs: 2500 });
+  assert.equal(stalled, 0);
+
+  // Badge formatters
+  assert.equal(formatCompactBadge(2682), '2682c');
+  assert.equal(formatInputBadge(128), '128');
+  assert.equal(formatInputBadge(0), '0');
+
+  // Font scale clamping
+  assert.equal(normalizeSettings({ badgeFontScale: 200 }).badgeFontScale, 150);
+  assert.equal(normalizeSettings({ badgeFontScale: 20 }).badgeFontScale, 70);
+  assert.equal(normalizeSettings({}).badgeFontScale, 100);
 });
 
 test('parseTargetTags handles angle brackets, Chinese commas, and spaces', () => {

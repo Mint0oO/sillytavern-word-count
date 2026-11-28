@@ -49,7 +49,7 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
           </label>
 
           <div class="wc-section">
-            <div class="wc-section-title">显示对象</div>
+            <div class="wc-section-title">显示与外观</div>
             <div class="wc-inline-checks">
               <label class="checkbox_label wc-check-row" for="wc-show-ai">
                 <input id="wc-show-ai" type="checkbox">
@@ -59,6 +59,22 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
                 <input id="wc-show-user" type="checkbox">
                 <span>玩家消息</span>
               </label>
+              <label class="checkbox_label wc-check-row" for="wc-show-tps" title="在 AI 回复的 t 下方显示生成速率（每秒 Token 数）">
+                <input id="wc-show-tps" type="checkbox">
+                <span>TPS</span>
+              </label>
+            </div>
+            <small class="wc-hint">TPS 显示在 AI 回复的 t 下方，流式时为实时速率；无生成耗时记录的消息（如开场白）不显示。</small>
+
+            <div class="wc-field-row">
+              <div class="wc-slider-head">
+                <label for="wc-badge-scale">外显字号大小</label>
+                <div class="wc-slider-actions">
+                  <span id="wc-badge-scale-val" class="wc-slider-value">100%</span>
+                  <button type="button" id="wc-reset-scale" class="menu_button wc-mini-btn" title="恢复默认字号（与原生 t / s 一致）">默认</button>
+                </div>
+              </div>
+              <input id="wc-badge-scale" class="wc-range" type="range" min="70" max="150" step="5" value="100">
             </div>
           </div>
 
@@ -76,7 +92,7 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
               <label for="wc-missing-mode">AI 未检测到主标签时</label>
               <select id="wc-missing-mode" class="text_pole wc-select">
                 <option value="fallback">自动回退（排除后全文）</option>
-                <option value="zero">严格模式（显示 0 字）</option>
+                <option value="zero">严格模式（显示 0c）</option>
               </select>
             </div>
           </div>
@@ -84,13 +100,20 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
           <div class="wc-section">
             <div class="wc-section-title">统计口径</div>
             <div class="wc-field-row">
-              <label for="wc-count-mode">字数计算方式</label>
-              <select id="wc-count-mode" class="text_pole wc-select">
-                <option value="non_whitespace">非空白字符（含标点，推荐）</option>
-                <option value="letters_only">纯文字（不含标点）</option>
-                <option value="cjk_word">中文按字 + 英文按词</option>
+              <label for="wc-count-unit">字数计算方式</label>
+              <select id="wc-count-unit" class="text_pole wc-select">
+                <option value="char">按字符统计（中文字 + 英文字母）</option>
+                <option value="word">按词数统计（中文按字 + 英文按词）</option>
               </select>
             </div>
+            <label class="checkbox_label wc-check-row" for="wc-include-punctuation">
+              <input id="wc-include-punctuation" type="checkbox">
+              <span>计入标点符号</span>
+            </label>
+            <label class="checkbox_label wc-check-row" id="wc-include-spaces-row" for="wc-include-spaces">
+              <input id="wc-include-spaces" type="checkbox">
+              <span>计入空格（仅按字符统计生效）</span>
+            </label>
             <label class="checkbox_label wc-check-row" for="wc-strip-md">
               <input id="wc-strip-md" type="checkbox">
               <span>去除 Markdown 格式符号（**、*、&gt; 等）</span>
@@ -117,7 +140,7 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
             <div class="wc-section-title">实时与扩展显示</div>
             <label class="checkbox_label wc-check-row" for="wc-realtime-streaming">
               <input id="wc-realtime-streaming" type="checkbox">
-              <span>AI 流式输出时实时更新字数</span>
+              <span>AI 流式输出时实时更新字数与速率</span>
             </label>
             <label class="checkbox_label wc-check-row" for="wc-realtime-editing">
               <input id="wc-realtime-editing" type="checkbox">
@@ -125,7 +148,7 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
             </label>
             <label class="checkbox_label wc-check-row" for="wc-show-input-counter">
               <input id="wc-show-input-counter" type="checkbox">
-              <span>底部输入框显示实时字数</span>
+              <span>底部输入框右下角显示字数</span>
             </label>
             <label class="checkbox_label wc-check-row" for="wc-show-chat-totals">
               <input id="wc-show-chat-totals" type="checkbox">
@@ -211,13 +234,22 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
     el('wc-enabled').checked = s.enabled;
     el('wc-show-ai').checked = s.showAi;
     el('wc-show-user').checked = s.showUser;
+    el('wc-show-tps').checked = s.showTps;
+    el('wc-badge-scale').value = String(s.badgeFontScale);
+    el('wc-badge-scale-val').textContent = `${s.badgeFontScale}%`;
     const targetInput = el('wc-display-target');
     if (document.activeElement !== targetInput) {
       targetInput.value = s.displayTargetRaw;
     }
     el('wc-user-ignore-targets').checked = s.userIgnoreTargets;
     el('wc-missing-mode').value = s.missingTargetMode;
-    el('wc-count-mode').value = s.countMode;
+    el('wc-count-unit').value = s.countUnit;
+    el('wc-include-punctuation').checked = s.includePunctuation;
+    const isWordMode = s.countUnit === 'word';
+    const spacesCheckbox = el('wc-include-spaces');
+    spacesCheckbox.checked = s.includeSpaces;
+    spacesCheckbox.disabled = isWordMode;
+    el('wc-include-spaces-row').classList.toggle('wc-dimmed', isWordMode);
     el('wc-strip-md').checked = s.stripMarkdown;
     el('wc-exclude-enabled').checked = s.excludeEnabled;
     el('wc-realtime-streaming').checked = s.realtimeStreaming;
@@ -235,10 +267,19 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
   el('wc-enabled').addEventListener('change', e => commit({ enabled: e.target.checked }));
   el('wc-show-ai').addEventListener('change', e => commit({ showAi: e.target.checked }));
   el('wc-show-user').addEventListener('change', e => commit({ showUser: e.target.checked }));
+  el('wc-show-tps').addEventListener('change', e => commit({ showTps: e.target.checked }));
+  el('wc-badge-scale').addEventListener('input', e => {
+    const scale = Number(e.target.value);
+    el('wc-badge-scale-val').textContent = `${scale}%`;
+    commit({ badgeFontScale: scale });
+  });
+  el('wc-reset-scale').addEventListener('click', () => commit({ badgeFontScale: 100 }));
   el('wc-display-target').addEventListener('input', e => commit({ displayTargetRaw: e.target.value }));
   el('wc-user-ignore-targets').addEventListener('change', e => commit({ userIgnoreTargets: e.target.checked }));
   el('wc-missing-mode').addEventListener('change', e => commit({ missingTargetMode: e.target.value }));
-  el('wc-count-mode').addEventListener('change', e => commit({ countMode: e.target.value }));
+  el('wc-count-unit').addEventListener('change', e => commit({ countUnit: e.target.value }));
+  el('wc-include-punctuation').addEventListener('change', e => commit({ includePunctuation: e.target.checked }));
+  el('wc-include-spaces').addEventListener('change', e => commit({ includeSpaces: e.target.checked }));
   el('wc-strip-md').addEventListener('change', e => commit({ stripMarkdown: e.target.checked }));
   el('wc-exclude-enabled').addEventListener('change', e => {
     commit({ excludeEnabled: e.target.checked });

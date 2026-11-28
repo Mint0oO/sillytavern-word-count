@@ -67,7 +67,7 @@ export function createPopover({ getSettings }) {
     root.style.top = `${Math.round(top)}px`;
   };
 
-  const buildRows = (analysis, isDraft) => {
+  const buildRows = analysis => {
     const { primary, tags, outside } = analysis;
     const rows = [];
 
@@ -116,11 +116,9 @@ export function createPopover({ getSettings }) {
     }
 
     // Plain message, fallback body, excluded-full mode, or strict zero mode.
-    const primaryLabel = isDraft
-      ? '草稿'
-      : primary.source === 'missing_zero'
-        ? `${parseTargetTags(getSettings().displayTargetRaw).map(t => `<${t.label}>`).join('/')}（未找到）`
-        : '正文';
+    const primaryLabel = primary.source === 'missing_zero'
+      ? `${parseTargetTags(getSettings().displayTargetRaw).map(t => `<${t.label}>`).join('/')}（未找到）`
+      : '正文';
 
     rows.push({
       label: primaryLabel,
@@ -151,9 +149,9 @@ export function createPopover({ getSettings }) {
     return rows;
   };
 
-  const renderContent = ({ title, analysis, chatSummary, isLive = false, isDraft = false }) => {
+  const renderContent = ({ title, analysis, chatSummary, isLive = false }) => {
     const settings = getSettings();
-    const rows = buildRows(analysis, isDraft);
+    const rows = buildRows(analysis);
 
     const rowsHtml = rows.map(row => `
       <div class="wc-row${row.isPrimary ? ' is-primary' : ''}"${row.isPrimary ? ' title="当前外显项"' : ''}>
@@ -170,7 +168,7 @@ export function createPopover({ getSettings }) {
     const totalHtml = showTotalRow ? `
       <div class="wc-divider"></div>
       <div class="wc-row wc-row-total">
-        <span class="wc-label-text">${isDraft ? '草稿总计' : '本楼总计'}</span>
+        <span class="wc-label-text">本楼总计</span>
         <span class="wc-num wc-num-strong">${formatCount(analysis.total.count)} 字</span>
       </div>
     ` : '';
@@ -241,7 +239,7 @@ export function createPopover({ getSettings }) {
   document.addEventListener('pointerdown', event => {
     if (!state.open) return;
     if (root.contains(event.target)) return;
-    if (event.target.closest?.('.wc-counter, #wc-input-counter')) return;
+    if (event.target.closest?.('.wc-counter:not(.wc-static)')) return;
     close();
   });
 

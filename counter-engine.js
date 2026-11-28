@@ -11,10 +11,14 @@ export const DEFAULT_SETTINGS = {
   enabled: true,
   showAi: true,
   showUser: true,
+  showTps: true,
+  badgeFontScale: 100, // percentage relative to native 0.9 * --mainFontSize (70..150)
   displayTargetRaw: 'content',
   userIgnoreTargets: true,
   missingTargetMode: 'fallback', // 'fallback' | 'zero'
-  countMode: 'non_whitespace',   // 'non_whitespace' | 'letters_only' | 'cjk_word'
+  countUnit: 'char',             // 'char' | 'word'
+  includePunctuation: true,
+  includeSpaces: false,
   stripMarkdown: true,
   excludeEnabled: true,
   excludeRules: DEFAULT_EXCLUDE_RULES.map(r => ({ ...r })),
@@ -54,16 +58,46 @@ export function normalizeSettings(raw = {}) {
       .map(r => ({ start: String(r.start ?? ''), end: String(r.end ?? '') }))
     : DEFAULT_EXCLUDE_RULES.map(r => ({ ...r }));
 
+  const hasExplicitUnit = s.countUnit === 'char' || s.countUnit === 'word';
+  let countUnit = DEFAULT_SETTINGS.countUnit;
+  let includePunctuation = DEFAULT_SETTINGS.includePunctuation;
+  let includeSpaces = DEFAULT_SETTINGS.includeSpaces;
+
+  if (hasExplicitUnit) {
+    countUnit = s.countUnit;
+    includePunctuation = s.includePunctuation !== false;
+    includeSpaces = Boolean(s.includeSpaces);
+  } else if (s.countMode === 'letters_only') {
+    countUnit = 'char';
+    includePunctuation = false;
+    includeSpaces = false;
+  } else if (s.countMode === 'cjk_word') {
+    countUnit = 'word';
+    includePunctuation = false;
+    includeSpaces = false;
+  } else {
+    countUnit = 'char';
+    includePunctuation = s.includePunctuation !== undefined ? Boolean(s.includePunctuation) : true;
+    includeSpaces = Boolean(s.includeSpaces);
+  }
+
+  const rawScale = Number(s.badgeFontScale);
+  const badgeFontScale = Number.isFinite(rawScale)
+    ? Math.min(150, Math.max(70, Math.round(rawScale)))
+    : DEFAULT_SETTINGS.badgeFontScale;
+
   return {
     enabled: s.enabled !== false,
     showAi: s.showAi !== false,
     showUser: s.showUser !== false,
+    showTps: s.showTps !== false,
+    badgeFontScale,
     displayTargetRaw: typeof s.displayTargetRaw === 'string' ? s.displayTargetRaw : DEFAULT_SETTINGS.displayTargetRaw,
     userIgnoreTargets: s.userIgnoreTargets !== false,
     missingTargetMode: s.missingTargetMode === 'zero' ? 'zero' : 'fallback',
-    countMode: ['non_whitespace', 'letters_only', 'cjk_word'].includes(s.countMode)
-      ? s.countMode
-      : DEFAULT_SETTINGS.countMode,
+    countUnit,
+    includePunctuation,
+    includeSpaces,
     stripMarkdown: s.stripMarkdown !== false,
     excludeEnabled: s.excludeEnabled !== false,
     excludeRules: rules,
@@ -367,27 +401,61 @@ export function cleanTextForCount(text, { stripMarkdown = true, streaming = fals
   return out;
 }
 
-export function countCleanedText(cleaned, countMode = 'non_whitespace') {
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const WORD_RE = /[\p{L}\p{N}]+(?:['’_-][\p{L}\p{N}]+)*/gu;
+
+function resolveCountOptions(optionsOrMode) {
+  if (typeof optionsOrMode === 'string') {
+    if (optionsOrMode === 'letters_only') {
+      return { countUnit: 'char', includePunctuation: false, includeSpaces: false };
+    }
+    if (optionsOrMode === 'cjk_word') {
+      return { countUnit: 'word', includePunctuation: false, includeSpaces: false };
+    }
+    return { countUnit: 'char', includePunctuation: true, includeSpaces: false };
+  }
+  const o = optionsOrMode && typeof optionsOrMode === 'object' ? optionsOrMode : {};
+  if (o.countUnit !== 'char' && o.countUnit !== 'word' && typeof o.countMode === 'string') {
+    return resolveCountOptions(o.countMode);
+  }
+  return {
+    countUnit: o.countUnit === 'word' ? 'word' : 'char',
+    includePunctuation: o.includePunctuation !== false,
+    includeSpaces: Boolean(o.includeSpaces),
+  };
+}
+
+export function countCleanedText(cleaned, options = {}) {
   if (!cleaned) {
-    return { count: 0, nonWhitespace: 0, lettersOnly: 0, cjkWord: 0 };
+    return { count: 0 };
   }
 
-  const nonWsStr = cleaned.replace(/[\s\u200B-\u200D\uFEFF]+/gu, '');
-  const nonWhitespace = Array.from(nonWsStr).length;
-  const lettersOnly = (cleaned.match(/[\p{L}\p{N}]/gu) ?? []).length;
+  const { countUnit, includePunctuation, includeSpaces } = resolveCountOptions(options);
 
-  const cjkRe = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
-  const cjkMatches = cleaned.match(cjkRe);
-  const cjkCount = cjkMatches ? cjkMatches.length : 0;
-  const withoutCjk = cjkCount ? cleaned.replace(cjkRe, ' ') : cleaned;
-  const wordMatches = withoutCjk.match(/[\p{L}\p{N}]+(?:['’_-][\p{L}\p{N}]+)*/gu);
-  const cjkWord = cjkCount + (wordMatches ? wordMatches.length : 0);
+  if (countUnit === 'word') {
+    const cjkMatches = cleaned.match(CJK_RE);
+    const cjkCount = cjkMatches ? cjkMatches.length : 0;
+    const withoutCjk = cjkCount ? cleaned.replace(CJK_RE, ' ') : cleaned;
+    const wordMatches = withoutCjk.match(WORD_RE);
+    const wordCount = wordMatches ? wordMatches.length : 0;
+    let punctCount = 0;
+    if (includePunctuation) {
+      const withoutWords = withoutCjk.replace(WORD_RE, '');
+      const punctOnly = withoutWords.replace(/[\s\u200B-\u200D\uFEFF]+/gu, '');
+      punctCount = Array.from(punctOnly).length;
+    }
+    return { count: cjkCount + wordCount + punctCount };
+  }
 
-  let count = nonWhitespace;
-  if (countMode === 'letters_only') count = lettersOnly;
-  else if (countMode === 'cjk_word') count = cjkWord;
+  if (includePunctuation) {
+    const stripped = includeSpaces
+      ? cleaned.replace(/[\r\n\v\f\u200B-\u200D\uFEFF]+/gu, '')
+      : cleaned.replace(/[\s\u200B-\u200D\uFEFF]+/gu, '');
+    return { count: Array.from(stripped).length };
+  }
 
-  return { count, nonWhitespace, lettersOnly, cjkWord };
+  const pattern = includeSpaces ? /[\p{L}\p{N}\p{Zs}\t]/gu : /[\p{L}\p{N}]/gu;
+  return { count: (cleaned.match(pattern) ?? []).length };
 }
 
 export function countText(text, options = {}) {
@@ -395,7 +463,7 @@ export function countText(text, options = {}) {
     stripMarkdown: options.stripMarkdown !== false,
     streaming: Boolean(options.streaming),
   });
-  return countCleanedText(cleaned, options.countMode ?? 'non_whitespace');
+  return countCleanedText(cleaned, options);
 }
 
 /**
@@ -417,7 +485,9 @@ export function analyzeMessage(rawMes, {
   const text = String(rawMes ?? '');
   const nativeReasoning = String(reasoning ?? '').trim();
   const countOpts = {
-    countMode: settings.countMode,
+    countUnit: settings.countUnit,
+    includePunctuation: settings.includePunctuation,
+    includeSpaces: settings.includeSpaces,
     stripMarkdown: settings.stripMarkdown,
     streaming,
   };
@@ -559,9 +629,6 @@ export function analyzeMessage(rawMes, {
     } else if (settings.missingTargetMode === 'zero') {
       primary = {
         count: 0,
-        nonWhitespace: 0,
-        lettersOnly: 0,
-        cjkWord: 0,
         source: 'missing_zero',
         matched: false,
         label: `未检测到 ${targetList.map(t => `<${t.label}>`).join('/')}`,
@@ -586,7 +653,9 @@ export function analyzeMessage(rawMes, {
     total: totalStats,
     rawChars,
     targetList,
-    countMode: settings.countMode,
+    countUnit: settings.countUnit,
+    includePunctuation: settings.includePunctuation,
+    includeSpaces: settings.includeSpaces,
   };
 }
 
@@ -641,6 +710,75 @@ export function summarizeChat(chat, rawSettings = DEFAULT_SETTINGS) {
   };
 }
 
+export function toTimestampMs(value) {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+  if (typeof value === 'string' && value.trim()) {
+    const asNum = Number(value);
+    if (Number.isFinite(asNum)) return asNum;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return NaN;
+}
+
+/**
+ * Compute average generation TPS (total tokens / total seconds) for a completed message.
+ */
+export function calculateAverageTps({ tokenCount, genStarted, genFinished } = {}) {
+  const tokens = Number(tokenCount);
+  const startMs = toTimestampMs(genStarted);
+  const endMs = toTimestampMs(genFinished);
+  if (!Number.isFinite(tokens) || tokens <= 0 || !Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+    return null;
+  }
+  const seconds = (endMs - startMs) / 1000;
+  if (!Number.isFinite(seconds) || seconds < 0.05) return null;
+  return {
+    tps: tokens / seconds,
+    tokens,
+    seconds,
+  };
+}
+
+/**
+ * Compute instantaneous streaming TPS over a sliding window of `{ t, tokens }` samples.
+ */
+export function calculateInstantTps(samples, { nowMs, startMs, windowMs = 2500 } = {}) {
+  if (!Array.isArray(samples) || samples.length === 0) return null;
+  const latest = samples[samples.length - 1];
+  if (!latest || !Number.isFinite(latest.t) || !Number.isFinite(latest.tokens) || latest.tokens <= 0) {
+    return null;
+  }
+
+  if (Number.isFinite(nowMs) && nowMs - latest.t > windowMs) {
+    return 0;
+  }
+
+  const cutoff = latest.t - windowMs;
+  let anchor = latest;
+  for (let i = samples.length - 2; i >= 0; i--) {
+    const candidate = samples[i];
+    if (!candidate || !Number.isFinite(candidate.t) || !Number.isFinite(candidate.tokens)) continue;
+    anchor = candidate;
+    if (candidate.t <= cutoff) break;
+  }
+
+  const dt = (latest.t - anchor.t) / 1000;
+  if (dt >= 0.4) {
+    return Math.max(0, latest.tokens - anchor.tokens) / dt;
+  }
+
+  if (Number.isFinite(startMs)) {
+    const elapsed = (latest.t - startMs) / 1000;
+    if (elapsed >= 0.2) {
+      return latest.tokens / elapsed;
+    }
+  }
+
+  return null;
+}
+
 export function formatCount(n) {
   const num = Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
   return num.toLocaleString('en-US');
@@ -648,5 +786,16 @@ export function formatCount(n) {
 
 export function formatCompactBadge(n) {
   const num = Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
-  return `${num}字`;
+  return `${num}c`;
+}
+
+export function formatInputBadge(n) {
+  const num = Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
+  return String(num);
+}
+
+export function formatTpsBadge(tps) {
+  if (!Number.isFinite(tps) || tps < 0) return '';
+  const value = tps >= 100 ? String(Math.round(tps)) : tps.toFixed(1);
+  return `${value}t/s`;
 }
