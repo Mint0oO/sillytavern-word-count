@@ -279,10 +279,17 @@
 
 #wc-extension-settings .wc-check-row {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  align-items: flex-start;
+  gap: 8px;
   margin: 0;
+  line-height: 1.45;
   cursor: pointer;
+}
+
+#wc-extension-settings .wc-check-row input[type="checkbox"] {
+  margin: 0.22em 0 0 0;
+  transform: none;
+  flex: none;
 }
 
 #wc-extension-settings .wc-field-row {

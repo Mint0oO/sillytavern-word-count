@@ -64,7 +64,7 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
                 <span>TPS</span>
               </label>
             </div>
-            <small class="wc-hint">TPS 显示在 AI 回复的 t 下方，流式时为实时速率；无生成耗时记录的消息（如开场白）不显示。</small>
+            <small class="wc-hint">TPS 流式时为实时速率，无生成记录则不显示。</small>
 
             <div class="wc-field-row">
               <div class="wc-slider-head">
@@ -88,13 +88,10 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
               <span>玩家消息直接统计全文（不受主标签限制）</span>
             </label>
 
-            <div class="wc-field-row">
-              <label for="wc-missing-mode">AI 未检测到主标签时</label>
-              <select id="wc-missing-mode" class="text_pole wc-select">
-                <option value="fallback">自动回退（排除后全文）</option>
-                <option value="zero">严格模式（显示 0c）</option>
-              </select>
-            </div>
+            <label class="checkbox_label wc-check-row" for="wc-missing-fallback">
+              <input id="wc-missing-fallback" type="checkbox">
+              <span>未检测到主标签时显示排除标签后的全文</span>
+            </label>
           </div>
 
           <div class="wc-section">
@@ -124,7 +121,7 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
             <div class="wc-section-head">
               <label class="checkbox_label wc-check-row" for="wc-exclude-enabled">
                 <input id="wc-exclude-enabled" type="checkbox">
-                <span>启用内容排除</span>
+                <span>内容排除</span>
               </label>
               <button type="button" id="wc-reset-exclude" class="menu_button wc-mini-btn" title="恢复默认排除规则">恢复默认</button>
             </div>
@@ -133,14 +130,14 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
               <i class="fa-solid fa-plus" aria-hidden="true"></i>
               <span>添加排除规则</span>
             </button>
-            <small class="wc-hint">支持标签对（如 &lt;status&gt; → &lt;/status&gt;）或自定义符号（如 『 → 』）。</small>
+            <small class="wc-hint">支持标签对和自定义符号（如 『 → 』）。<br>排除的内容不计入外显字数与全聊累计，详情弹窗仍可查看各标签分布。</small>
           </div>
 
           <div class="wc-section">
             <div class="wc-section-title">实时与扩展显示</div>
             <label class="checkbox_label wc-check-row" for="wc-realtime-streaming">
               <input id="wc-realtime-streaming" type="checkbox">
-              <span>AI 流式输出时实时更新字数与速率</span>
+              <span>流式输出时实时更新字数与速率</span>
             </label>
             <label class="checkbox_label wc-check-row" for="wc-realtime-editing">
               <input id="wc-realtime-editing" type="checkbox">
@@ -148,11 +145,11 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
             </label>
             <label class="checkbox_label wc-check-row" for="wc-show-input-counter">
               <input id="wc-show-input-counter" type="checkbox">
-              <span>底部输入框右下角显示字数</span>
+              <span>底部输入框显示字数</span>
             </label>
             <label class="checkbox_label wc-check-row" for="wc-show-chat-totals">
               <input id="wc-show-chat-totals" type="checkbox">
-              <span>点击详情中显示整场聊天累计字数</span>
+              <span>显示本聊天中全楼层累计字数</span>
             </label>
           </div>
         </div>
@@ -242,7 +239,7 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
       targetInput.value = s.displayTargetRaw;
     }
     el('wc-user-ignore-targets').checked = s.userIgnoreTargets;
-    el('wc-missing-mode').value = s.missingTargetMode;
+    el('wc-missing-fallback').checked = s.missingTargetMode !== 'zero';
     el('wc-count-unit').value = s.countUnit;
     el('wc-include-punctuation').checked = s.includePunctuation;
     const isWordMode = s.countUnit === 'word';
@@ -276,7 +273,7 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
   el('wc-reset-scale').addEventListener('click', () => commit({ badgeFontScale: 100 }));
   el('wc-display-target').addEventListener('input', e => commit({ displayTargetRaw: e.target.value }));
   el('wc-user-ignore-targets').addEventListener('change', e => commit({ userIgnoreTargets: e.target.checked }));
-  el('wc-missing-mode').addEventListener('change', e => commit({ missingTargetMode: e.target.value }));
+  el('wc-missing-fallback').addEventListener('change', e => commit({ missingTargetMode: e.target.checked ? 'fallback' : 'zero' }));
   el('wc-count-unit').addEventListener('change', e => commit({ countUnit: e.target.value }));
   el('wc-include-punctuation').addEventListener('change', e => commit({ includePunctuation: e.target.checked }));
   el('wc-include-spaces').addEventListener('change', e => commit({ includeSpaces: e.target.checked }));
