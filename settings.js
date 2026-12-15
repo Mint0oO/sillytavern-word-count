@@ -1,8 +1,24 @@
 import {
+  DEFAULT_CUSTOM_CSS,
   DEFAULT_EXCLUDE_RULES,
   SETTINGS_KEY,
   normalizeSettings,
 } from './counter-engine.js';
+
+const SIDE_OPTIONS_BY_ANCHOR = {
+  token: [
+    { value: 'bottom', label: '下方' },
+    { value: 'top', label: '上方' },
+    { value: 'left', label: '左侧' },
+    { value: 'right', label: '右侧' },
+  ],
+  content: [
+    { value: 'top_left', label: '左上-名字旁' },
+    { value: 'top_right', label: '右上-按钮旁' },
+    { value: 'bottom_left', label: '左下-正文尾' },
+    { value: 'bottom_right', label: '右下-正文尾' },
+  ],
+};
 
 export function loadSettings(getContext) {
   const ctx = getContext?.();
@@ -66,15 +82,46 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
             </div>
             <small class="wc-hint">TPS 流式时为实时速率，无生成记录则不显示。</small>
 
-            <div class="wc-field-row">
-              <div class="wc-slider-head">
-                <label for="wc-badge-scale">外显字号大小</label>
-                <div class="wc-slider-actions">
-                  <span id="wc-badge-scale-val" class="wc-slider-value">100%</span>
-                  <button type="button" id="wc-reset-scale" class="menu_button wc-mini-btn" title="恢复默认字号（与原生 t / s 一致）">默认</button>
+            <div class="wc-layout-bar">
+              <div class="wc-layout-group wc-layout-pos">
+                <span class="wc-inline-label">在</span>
+                <select id="wc-position-anchor" class="text_pole wc-select" aria-label="参照">
+                  <option value="token">token</option>
+                  <option value="content">正文</option>
+                </select>
+                <select id="wc-position-side" class="text_pole wc-select" aria-label="位置"></select>
+              </div>
+              <div class="wc-layout-group wc-layout-scale">
+                <label for="wc-badge-scale" class="wc-inline-label">字号</label>
+                <div class="wc-scale-control text_pole">
+                  <input id="wc-badge-scale" class="wc-scale-input" type="number" min="70" max="150" step="5" value="100" aria-label="外显字号百分比">
+                  <span class="wc-scale-unit" aria-hidden="true">%</span>
+                  <div class="wc-scale-steppers">
+                    <button type="button" id="wc-scale-up" class="wc-step-btn" title="放大 5%" aria-label="放大字号">▲</button>
+                    <button type="button" id="wc-scale-down" class="wc-step-btn" title="缩小 5%" aria-label="缩小字号">▼</button>
+                  </div>
                 </div>
               </div>
-              <input id="wc-badge-scale" class="wc-range" type="range" min="70" max="150" step="5" value="100">
+            </div>
+
+            <div class="wc-css-block" id="wc-css-block">
+              <div class="wc-css-head">
+                <button type="button" id="wc-css-toggle-panel" class="wc-css-fold-btn" aria-expanded="false">
+                  <span class="wc-css-arrow" aria-hidden="true">▸</span>
+                  <span>自定义 CSS</span>
+                </button>
+                <label class="checkbox_label wc-check-row wc-css-enable-label" for="wc-custom-css-enabled">
+                  <input id="wc-custom-css-enabled" type="checkbox">
+                  <span>启用</span>
+                </label>
+              </div>
+              <div id="wc-css-editor-wrap" class="wc-css-editor-wrap" hidden>
+                <textarea id="wc-custom-css-input" class="text_pole wc-textarea" rows="8" spellcheck="false"></textarea>
+                <div class="wc-css-actions">
+                  <small class="wc-hint">可按注释直接修改，或整段发给 AI 帮你写美化。</small>
+                  <button type="button" id="wc-reset-custom-css" class="menu_button wc-mini-btn" title="恢复为默认带注释样式模板">恢复默认</button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -114,6 +161,14 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
             <label class="checkbox_label wc-check-row" for="wc-strip-md">
               <input id="wc-strip-md" type="checkbox">
               <span>去除 Markdown 格式符号（**、*、&gt; 等）</span>
+            </label>
+            <label class="checkbox_label wc-check-row" for="wc-ignore-html-comments">
+              <input id="wc-ignore-html-comments" type="checkbox">
+              <span>忽略 HTML 注释（&lt;!-- ... --&gt;）</span>
+            </label>
+            <label class="checkbox_label wc-check-row" for="wc-ignore-style-script">
+              <input id="wc-ignore-style-script" type="checkbox">
+              <span>忽略内嵌样式与脚本（&lt;style&gt; / &lt;script&gt;）</span>
             </label>
           </div>
 
@@ -226,14 +281,51 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
     });
   };
 
+  let cssEditorExpanded = Boolean(getSettings().customCssEnabled);
+  let lastSideAnchor = '';
+
+  const renderSideOptions = anchor => {
+    const sideSelect = el('wc-position-side');
+    const options = SIDE_OPTIONS_BY_ANCHOR[anchor] ?? SIDE_OPTIONS_BY_ANCHOR.token;
+    if (lastSideAnchor !== anchor) {
+      sideSelect.innerHTML = '';
+      for (const opt of options) {
+        const optionEl = document.createElement('option');
+        optionEl.value = opt.value;
+        optionEl.textContent = opt.label;
+        sideSelect.append(optionEl);
+      }
+      lastSideAnchor = anchor;
+    }
+  };
+
+  const syncCssFold = enabled => {
+    el('wc-css-block').classList.toggle('is-open', cssEditorExpanded);
+    el('wc-css-toggle-panel').setAttribute('aria-expanded', String(cssEditorExpanded));
+    el('wc-css-editor-wrap').hidden = !cssEditorExpanded;
+    el('wc-custom-css-input').classList.toggle('wc-dimmed', !enabled);
+  };
+
   const syncDrawer = () => {
     const s = getSettings();
     el('wc-enabled').checked = s.enabled;
     el('wc-show-ai').checked = s.showAi;
     el('wc-show-user').checked = s.showUser;
     el('wc-show-tps').checked = s.showTps;
-    el('wc-badge-scale').value = String(s.badgeFontScale);
-    el('wc-badge-scale-val').textContent = `${s.badgeFontScale}%`;
+    el('wc-position-anchor').value = s.positionAnchor;
+    renderSideOptions(s.positionAnchor);
+    el('wc-position-side').value = s.positionSide;
+    const scaleInput = el('wc-badge-scale');
+    if (document.activeElement !== scaleInput) {
+      scaleInput.value = String(s.badgeFontScale);
+    }
+    el('wc-custom-css-enabled').checked = s.customCssEnabled;
+    const customCssInput = el('wc-custom-css-input');
+    if (document.activeElement !== customCssInput) {
+      customCssInput.value = s.customCss;
+    }
+    syncCssFold(s.customCssEnabled);
+
     const targetInput = el('wc-display-target');
     if (document.activeElement !== targetInput) {
       targetInput.value = s.displayTargetRaw;
@@ -248,6 +340,8 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
     spacesCheckbox.disabled = isWordMode;
     el('wc-include-spaces-row').classList.toggle('wc-dimmed', isWordMode);
     el('wc-strip-md').checked = s.stripMarkdown;
+    el('wc-ignore-html-comments').checked = s.ignoreHtmlComments;
+    el('wc-ignore-style-script').checked = s.ignoreStyleScript;
     el('wc-exclude-enabled').checked = s.excludeEnabled;
     el('wc-realtime-streaming').checked = s.realtimeStreaming;
     el('wc-realtime-editing').checked = s.realtimeEditing;
@@ -265,12 +359,51 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
   el('wc-show-ai').addEventListener('change', e => commit({ showAi: e.target.checked }));
   el('wc-show-user').addEventListener('change', e => commit({ showUser: e.target.checked }));
   el('wc-show-tps').addEventListener('change', e => commit({ showTps: e.target.checked }));
-  el('wc-badge-scale').addEventListener('input', e => {
-    const scale = Number(e.target.value);
-    el('wc-badge-scale-val').textContent = `${scale}%`;
-    commit({ badgeFontScale: scale });
+  el('wc-position-anchor').addEventListener('change', e => {
+    const nextAnchor = e.target.value === 'content' ? 'content' : 'token';
+    commit({
+      positionAnchor: nextAnchor,
+      positionSide: nextAnchor === 'content' ? 'top_left' : 'bottom',
+    });
   });
-  el('wc-reset-scale').addEventListener('click', () => commit({ badgeFontScale: 100 }));
+  el('wc-position-side').addEventListener('change', e => commit({ positionSide: e.target.value }));
+  const scaleInputEl = el('wc-badge-scale');
+  scaleInputEl.addEventListener('input', e => {
+    const raw = e.target.value.trim();
+    if (!raw) return;
+    const val = Number(raw);
+    if (Number.isFinite(val)) {
+      commit({ badgeFontScale: val });
+    }
+  });
+  scaleInputEl.addEventListener('blur', e => {
+    const val = Number(e.target.value);
+    const next = Number.isFinite(val) ? Math.min(150, Math.max(70, Math.round(val))) : 100;
+    commit({ badgeFontScale: next });
+    scaleInputEl.value = String(next);
+  });
+  const stepScale = delta => {
+    const next = Math.min(150, Math.max(70, getSettings().badgeFontScale + delta));
+    commit({ badgeFontScale: next });
+    scaleInputEl.value = String(next);
+  };
+  el('wc-scale-up').addEventListener('click', () => stepScale(5));
+  el('wc-scale-down').addEventListener('click', () => stepScale(-5));
+  el('wc-css-toggle-panel').addEventListener('click', () => {
+    cssEditorExpanded = !cssEditorExpanded;
+    syncCssFold(getSettings().customCssEnabled);
+  });
+  el('wc-custom-css-enabled').addEventListener('change', e => {
+    const checked = e.target.checked;
+    if (checked) cssEditorExpanded = true;
+    commit({ customCssEnabled: checked });
+  });
+  el('wc-custom-css-input').addEventListener('input', e => commit({ customCss: e.target.value }));
+  el('wc-reset-custom-css').addEventListener('click', () => {
+    commit({ customCss: DEFAULT_CUSTOM_CSS });
+    el('wc-custom-css-input').value = DEFAULT_CUSTOM_CSS;
+  });
+
   el('wc-display-target').addEventListener('input', e => commit({ displayTargetRaw: e.target.value }));
   el('wc-user-ignore-targets').addEventListener('change', e => commit({ userIgnoreTargets: e.target.checked }));
   el('wc-missing-fallback').addEventListener('change', e => commit({ missingTargetMode: e.target.checked ? 'fallback' : 'zero' }));
@@ -278,6 +411,8 @@ export function mountSettingsDrawer({ getSettings, onUpdate }) {
   el('wc-include-punctuation').addEventListener('change', e => commit({ includePunctuation: e.target.checked }));
   el('wc-include-spaces').addEventListener('change', e => commit({ includeSpaces: e.target.checked }));
   el('wc-strip-md').addEventListener('change', e => commit({ stripMarkdown: e.target.checked }));
+  el('wc-ignore-html-comments').addEventListener('change', e => commit({ ignoreHtmlComments: e.target.checked }));
+  el('wc-ignore-style-script').addEventListener('change', e => commit({ ignoreStyleScript: e.target.checked }));
   el('wc-exclude-enabled').addEventListener('change', e => {
     commit({ excludeEnabled: e.target.checked });
     excludeList.classList.toggle('wc-dimmed', !e.target.checked);

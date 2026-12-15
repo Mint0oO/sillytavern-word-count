@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_CUSTOM_CSS,
   DEFAULT_SETTINGS,
   analyzeMessage,
   calculateAverageTps,
@@ -255,4 +256,105 @@ test('summarizeChat aggregates AI and user counts accurately', () => {
   assert.equal(sum.aiCount, 2);
   assert.equal(sum.userCount, 1);
   assert.equal(sum.messageCount, 3);
+});
+
+test('ignoreHtmlComments and ignoreStyleScript default to true and can be toggled off', () => {
+  const mes = [
+    '<content>',
+    '<!-- 注释内容 -->',
+    '<style>.a { color: red; }</style>',
+    '<script>console.log(123)</script>',
+    '正文六字在此。',
+    '</content>',
+  ].join('\n');
+
+  // Default: comments and <style>/<script> are ignored.
+  const defRes = analyzeMessage(mes, { settings: DEFAULT_SETTINGS });
+  assert.equal(defRes.primary.count, 7); // '正文六字在此。'
+
+  // Uncheck ignoreHtmlComments: comment inner text counts unless excluded by a literal rule.
+  const withCommentRes = analyzeMessage(mes, {
+    settings: { ...DEFAULT_SETTINGS, ignoreHtmlComments: false },
+  });
+  assert.ok(withCommentRes.primary.count > 7);
+
+  // When ignoreHtmlComments is false, user can still exclude specific comment prefixes via excludeRules.
+  const partialCommentExclude = analyzeMessage(
+    '<content><!-- note: 草稿 --><!-- keep: 保留 -->正文。</content>',
+    {
+      settings: {
+        ...DEFAULT_SETTINGS,
+        ignoreHtmlComments: false,
+        excludeRules: [{ start: '<!-- note:', end: '-->' }],
+      },
+    },
+  );
+  // 'keep: 保留' (7) + '正文。' (3) = 10
+  assert.equal(partialCommentExclude.primary.count, 10);
+
+  // Uncheck ignoreStyleScript: style/script inner text counts, and can still be excluded manually.
+  const withStyleRes = analyzeMessage('<content><style>abc</style>正文。</content>', {
+    settings: { ...DEFAULT_SETTINGS, ignoreStyleScript: false },
+  });
+  assert.equal(withStyleRes.primary.count, 6);
+
+  const manualStyleExclude = analyzeMessage('<content><style>abc</style>正文。</content>', {
+    settings: {
+      ...DEFAULT_SETTINGS,
+      ignoreStyleScript: false,
+      excludeRules: [{ start: '<style>', end: '</style>' }],
+    },
+  });
+  assert.equal(manualStyleExclude.primary.count, 3);
+});
+
+test('normalizeSettings validates positionAnchor, positionSide, customCss, and filter settings', () => {
+  const def = normalizeSettings({});
+  assert.equal(def.positionAnchor, 'token');
+  assert.equal(def.positionSide, 'bottom');
+  assert.equal(def.customCssEnabled, false);
+  assert.equal(def.customCss, DEFAULT_CUSTOM_CSS);
+  assert.equal(def.ignoreHtmlComments, true);
+  assert.equal(def.ignoreStyleScript, true);
+
+  // Empty customCss when disabled falls back to DEFAULT_CUSTOM_CSS template
+  const emptyDisabled = normalizeSettings({ customCssEnabled: false, customCss: '' });
+  assert.equal(emptyDisabled.customCss, DEFAULT_CUSTOM_CSS);
+
+  // Empty customCss when enabled stays empty (user intentionally cleared it)
+  const emptyEnabled = normalizeSettings({ customCssEnabled: true, customCss: '' });
+  assert.equal(emptyEnabled.customCss, '');
+
+  const customToken = normalizeSettings({
+    positionAnchor: 'token',
+    positionSide: 'right',
+    customCssEnabled: true,
+    customCss: '.wc-counter { color: red; }',
+    ignoreHtmlComments: false,
+    ignoreStyleScript: false,
+  });
+  assert.equal(customToken.positionAnchor, 'token');
+  assert.equal(customToken.positionSide, 'right');
+  assert.equal(customToken.customCssEnabled, true);
+  assert.equal(customToken.customCss, '.wc-counter { color: red; }');
+  assert.equal(customToken.ignoreHtmlComments, false);
+  assert.equal(customToken.ignoreStyleScript, false);
+
+  const customContent = normalizeSettings({
+    positionAnchor: 'content',
+    positionSide: 'bottom_right',
+  });
+  assert.equal(customContent.positionAnchor, 'content');
+  assert.equal(customContent.positionSide, 'bottom_right');
+
+  // Mismatched or invalid sides fall back cleanly per anchor
+  const badTokenSide = normalizeSettings({ positionAnchor: 'token', positionSide: 'top_left' });
+  assert.equal(badTokenSide.positionSide, 'bottom');
+
+  const badContentSide = normalizeSettings({ positionAnchor: 'content', positionSide: 'bottom' });
+  assert.equal(badContentSide.positionSide, 'top_left');
+
+  const badAnchor = normalizeSettings({ positionAnchor: 'unknown', positionSide: 'left' });
+  assert.equal(badAnchor.positionAnchor, 'token');
+  assert.equal(badAnchor.positionSide, 'left');
 });

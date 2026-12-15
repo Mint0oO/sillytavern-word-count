@@ -2,6 +2,62 @@
 
 export const SETTINGS_KEY = 'sillytavern_word_count';
 
+export const POSITION_ANCHORS = ['token', 'content'];
+export const TOKEN_SIDES = ['bottom', 'top', 'left', 'right'];
+export const CONTENT_SIDES = ['top_left', 'top_right', 'bottom_left', 'bottom_right'];
+
+export const DEFAULT_CUSTOM_CSS = `/* 默认自适应样式模板（勾选上方“启用”后生效；继承酒馆主题字体与配色） */
+
+/* 1. 消息旁的外显字数与 TPS 速率（默认跟随酒馆字体与文本色） */
+.mes .wc-counter,
+.mes .wc-tps {
+  color: inherit;
+  font-family: var(--mainFontFamily, inherit);
+  font-size: calc(var(--mainFontSize) * 0.9 * var(--wc-badge-scale, 1));
+  font-weight: 600;
+  opacity: 0.7;
+  background-color: transparent;
+  padding: 1px 3px;
+  border-radius: 4px;
+  /* 微调位置时可取消下面这行注释，例如向右移 4px、向上移 2px */
+  /* transform: translate(4px, -2px); */
+}
+
+/* 2. 流式输出或编辑中的高亮状态（跟随酒馆主题强调色） */
+.mes .wc-counter.wc-live,
+.mes .wc-tps.wc-live {
+  opacity: 0.95;
+  color: var(--SmartThemeQuoteColor, #6ea8fe);
+}
+
+/* 3. 点击字数弹出的详情卡片（跟随酒馆毛玻璃、边框、字体与字号） */
+#wc-popover.wc-popover {
+  width: min(244px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(160, 160, 160, 0.35));
+  background-color: var(--SmartThemeBlurTintColor, rgba(26, 28, 32, 0.96));
+  color: var(--SmartThemeBodyColor, #e8e8e8);
+  font-family: var(--mainFontFamily, inherit);
+  font-size: clamp(12px, calc(var(--mainFontSize, 15px) * 0.88), 16px);
+  backdrop-filter: blur(max(var(--SmartThemeBlurStrength, 12px), 12px));
+  box-shadow: 0 10px 28px var(--SmartThemeShadowColor, rgba(0, 0, 0, 0.45));
+}
+
+/* 弹窗里当前外显项的圆点颜色（跟随主题强调色） */
+#wc-popover .wc-row.is-primary .wc-dot {
+  background: var(--SmartThemeQuoteColor, currentColor);
+}
+
+/* 4. 底部输入框右下角的字数角标 */
+#wc-input-counter.wc-input-counter {
+  color: var(--SmartThemeBodyColor, inherit);
+  opacity: 0.62;
+  font-size: clamp(10px, calc(var(--mainFontSize, 15px) * 0.72), 13px);
+  right: 12px;
+  bottom: 2px;
+}`;
+
 export const DEFAULT_EXCLUDE_RULES = [
   { start: '<think>', end: '</think>' },
   { start: '<thinking>', end: '</thinking>' },
@@ -13,6 +69,10 @@ export const DEFAULT_SETTINGS = {
   showUser: true,
   showTps: true,
   badgeFontScale: 100, // percentage relative to native 0.9 * --mainFontSize (70..150)
+  positionAnchor: 'token', // 'token' | 'content'
+  positionSide: 'bottom',  // token: 'bottom'|'top'|'left'|'right'; content: 'top_left'|'top_right'|'bottom_left'|'bottom_right'
+  customCssEnabled: false,
+  customCss: DEFAULT_CUSTOM_CSS,
   displayTargetRaw: 'content',
   userIgnoreTargets: true,
   missingTargetMode: 'fallback', // 'fallback' | 'zero'
@@ -20,6 +80,8 @@ export const DEFAULT_SETTINGS = {
   includePunctuation: true,
   includeSpaces: false,
   stripMarkdown: true,
+  ignoreHtmlComments: true,
+  ignoreStyleScript: true,
   excludeEnabled: true,
   excludeRules: DEFAULT_EXCLUDE_RULES.map(r => ({ ...r })),
   realtimeStreaming: true,
@@ -86,12 +148,25 @@ export function normalizeSettings(raw = {}) {
     ? Math.min(150, Math.max(70, Math.round(rawScale)))
     : DEFAULT_SETTINGS.badgeFontScale;
 
+  const positionAnchor = s.positionAnchor === 'content' ? 'content' : 'token';
+  const positionSide = positionAnchor === 'content'
+    ? (CONTENT_SIDES.includes(s.positionSide) ? s.positionSide : 'top_left')
+    : (TOKEN_SIDES.includes(s.positionSide) ? s.positionSide : 'bottom');
+  const customCssEnabled = Boolean(s.customCssEnabled);
+  const customCss = (typeof s.customCss === 'string' && (s.customCss.length > 0 || customCssEnabled))
+    ? s.customCss
+    : DEFAULT_CUSTOM_CSS;
+
   return {
     enabled: s.enabled !== false,
     showAi: s.showAi !== false,
     showUser: s.showUser !== false,
     showTps: s.showTps !== false,
     badgeFontScale,
+    positionAnchor,
+    positionSide,
+    customCssEnabled,
+    customCss,
     displayTargetRaw: typeof s.displayTargetRaw === 'string' ? s.displayTargetRaw : DEFAULT_SETTINGS.displayTargetRaw,
     userIgnoreTargets: s.userIgnoreTargets !== false,
     missingTargetMode: s.missingTargetMode === 'zero' ? 'zero' : 'fallback',
@@ -99,6 +174,8 @@ export function normalizeSettings(raw = {}) {
     includePunctuation,
     includeSpaces,
     stripMarkdown: s.stripMarkdown !== false,
+    ignoreHtmlComments: s.ignoreHtmlComments !== false,
+    ignoreStyleScript: s.ignoreStyleScript !== false,
     excludeEnabled: s.excludeEnabled !== false,
     excludeRules: rules,
     realtimeStreaming: s.realtimeStreaming !== false,
@@ -353,7 +430,12 @@ function scanTagBlocks(text, trackedNames, excludeTags, protectedSpans, literalS
   return blocks;
 }
 
-export function cleanTextForCount(text, { stripMarkdown = true, streaming = false } = {}) {
+export function cleanTextForCount(text, {
+  stripMarkdown = true,
+  streaming = false,
+  ignoreHtmlComments = true,
+  ignoreStyleScript = true,
+} = {}) {
   let out = String(text ?? '');
   if (!out) return '';
 
@@ -362,9 +444,15 @@ export function cleanTextForCount(text, { stripMarkdown = true, streaming = fals
     out = out.replace(/<[^>\n]{0,60}$/, '');
   }
 
-  // Remove comments and embedded style/script payloads.
-  out = out.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
-  out = out.replace(/<(style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
+  // Remove or unwrap HTML comments, and optionally remove embedded style/script payloads.
+  if (ignoreHtmlComments) {
+    out = out.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+  } else {
+    out = out.replace(/<!--|-->/g, '');
+  }
+  if (ignoreStyleScript) {
+    out = out.replace(/<(style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
+  }
 
   // Turn <br> and closing block tags into newlines so adjacent words don't fuse.
   out = out.replace(/<br\s*\/?>/gi, '\n');
@@ -462,6 +550,8 @@ export function countText(text, options = {}) {
   const cleaned = cleanTextForCount(text, {
     stripMarkdown: options.stripMarkdown !== false,
     streaming: Boolean(options.streaming),
+    ignoreHtmlComments: options.ignoreHtmlComments !== false,
+    ignoreStyleScript: options.ignoreStyleScript !== false,
   });
   return countCleanedText(cleaned, options);
 }
@@ -489,6 +579,8 @@ export function analyzeMessage(rawMes, {
     includePunctuation: settings.includePunctuation,
     includeSpaces: settings.includeSpaces,
     stripMarkdown: settings.stripMarkdown,
+    ignoreHtmlComments: settings.ignoreHtmlComments,
+    ignoreStyleScript: settings.ignoreStyleScript,
     streaming,
   };
 

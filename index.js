@@ -18,7 +18,9 @@ import { createPopover } from './popover.js';
 
 const COUNTER_CLASS = 'wc-counter';
 const TPS_CLASS = 'wc-tps';
+const GROUP_CLASS = 'wc-group';
 const INPUT_COUNTER_ID = 'wc-input-counter';
+const CUSTOM_CSS_STYLE_ID = 'wc-custom-css-style';
 
 function messageIdFromEl(el) {
   const mes = el?.closest?.('.mes');
@@ -67,6 +69,22 @@ function init() {
   function applyAppearanceSettings() {
     const scale = (settings.badgeFontScale ?? 100) / 100;
     document.documentElement.style.setProperty('--wc-badge-scale', String(scale));
+
+    const cssText = typeof settings.customCss === 'string' ? settings.customCss.trim() : '';
+    const active = Boolean(settings.customCssEnabled && cssText);
+    let styleEl = document.head.querySelector(`style#${CUSTOM_CSS_STYLE_ID}`);
+    if (active) {
+      if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = CUSTOM_CSS_STYLE_ID;
+        document.head.append(styleEl);
+      }
+      if (styleEl.textContent !== cssText) {
+        styleEl.textContent = cssText;
+      }
+    } else if (styleEl) {
+      styleEl.remove();
+    }
   }
 
   function resetLiveTps() {
@@ -382,54 +400,211 @@ function init() {
     }
   }
 
+  function isHorizontalContainer(el) {
+    if (!(el instanceof Element)) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display.includes('flex')) {
+      return cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse';
+    }
+    return cs.display === 'inline' || cs.display === 'inline-block';
+  }
+
+  function ensureGroup(existingGroup, className, nodes) {
+    const group = existingGroup ?? document.createElement('div');
+    if (group.className !== className) {
+      group.className = className;
+    }
+    nodes.forEach(node => node.classList.remove('wc-token-inline'));
+    const matchesOrder = group.children.length === nodes.length
+      && nodes.every((node, i) => group.children[i] === node);
+    if (!matchesOrder) {
+      group.replaceChildren(...nodes);
+    }
+    return group;
+  }
+
+  function placeNodesBefore(refEl, nodes) {
+    if (nodes.length === 2) {
+      if (nodes[0].nextElementSibling !== nodes[1] || nodes[1].nextElementSibling !== refEl) {
+        refEl.before(nodes[0], nodes[1]);
+      }
+    } else if (nodes.length === 1 && nodes[0].nextElementSibling !== refEl) {
+      refEl.before(nodes[0]);
+    }
+  }
+
+  function mountAtToken(mesEl, { tpsEl, badge, existingGroup, side }) {
+    const avatarWrapper = mesEl.querySelector('.mesAvatarWrapper');
+    const tokenEl = avatarWrapper?.querySelector('.tokenCounterDisplay')
+      ?? mesEl.querySelector('.tokenCounterDisplay');
+    const parentEl = tokenEl?.parentElement ?? avatarWrapper;
+    if (!parentEl) return;
+
+    const nodes = [tpsEl, badge].filter(Boolean);
+    const horizontal = isHorizontalContainer(parentEl);
+
+    if ((side === 'left' || side === 'right') && !horizontal) {
+      const group = ensureGroup(existingGroup, `${GROUP_CLASS} wc-pos-token-side wc-pos-token-${side}`, nodes);
+      if (group.parentElement !== parentEl || parentEl.lastElementChild !== group) {
+        parentEl.append(group);
+      }
+
+      const alignRef = [
+        tokenEl,
+        parentEl.querySelector('.mes_timer'),
+        parentEl.querySelector('.mesIDDisplay'),
+        parentEl.querySelector('.avatar'),
+      ].find(el => el instanceof HTMLElement && el.offsetHeight > 0);
+
+      let topPx = 0;
+      if (alignRef) {
+        if (alignRef.offsetParent === parentEl) {
+          topPx = alignRef.offsetTop;
+        } else {
+          const parentRect = parentEl.getBoundingClientRect();
+          const refRect = alignRef.getBoundingClientRect();
+          if (parentRect.height > 0) {
+            topPx = Math.max(0, Math.round(refRect.top - parentRect.top));
+          }
+        }
+      }
+      const nextTop = `${topPx}px`;
+      if (group.style.top !== nextTop) {
+        group.style.top = nextTop;
+      }
+      return;
+    }
+
+    existingGroup?.remove();
+    nodes.forEach(node => node.classList.toggle('wc-token-inline', horizontal));
+
+    if (side === 'top' || (horizontal && side === 'left')) {
+      const refEl = tokenEl
+        ?? parentEl.querySelector('.mes_timer')
+        ?? parentEl.querySelector('.mesIDDisplay');
+      if (refEl) {
+        placeNodesBefore(refEl, nodes);
+      } else {
+        for (const node of nodes) {
+          if (node.parentElement !== parentEl) parentEl.append(node);
+        }
+      }
+      return;
+    }
+
+    // Default 'bottom' (or 'right' when native token container is horizontal).
+    if (tpsEl) {
+      if (tokenEl) {
+        if (tokenEl.nextElementSibling !== tpsEl) tokenEl.after(tpsEl);
+      } else if (tpsEl.parentElement !== parentEl) {
+        parentEl.append(tpsEl);
+      }
+    }
+    const anchor = tpsEl ?? tokenEl;
+    if (anchor) {
+      if (anchor.nextElementSibling !== badge) anchor.after(badge);
+    } else if (badge.parentElement !== parentEl) {
+      parentEl.append(badge);
+    }
+  }
+
+  function resolveContentMount(mesEl, side) {
+    if (side === 'top_left') {
+      const chName = mesEl.querySelector('.mes_block > .ch_name') ?? mesEl.querySelector('.ch_name');
+      if (!chName) return null;
+      const target = chName.querySelector('.alignItemsBaseline') ?? chName.querySelector('.flex1') ?? chName;
+      return { target, insert: 'append' };
+    }
+    if (side === 'top_right') {
+      const chName = mesEl.querySelector('.mes_block > .ch_name') ?? mesEl.querySelector('.ch_name');
+      if (!chName) return null;
+      const buttons = chName.querySelector('.mes_buttons');
+      if (buttons && buttons.parentElement === chName) {
+        return { target: buttons, insert: 'before' };
+      }
+      return { target: chName, insert: 'append' };
+    }
+    if (side === 'bottom_left' || side === 'bottom_right') {
+      const block = mesEl.querySelector('.mes_block');
+      if (!block) return null;
+      const mesText = block.querySelector(':scope > .mes_text') ?? block.querySelector('.mes_text');
+      if (mesText && mesText.parentElement === block) {
+        return { target: mesText, insert: 'after' };
+      }
+      return { target: block, insert: 'append' };
+    }
+    return null;
+  }
+
+  function mountBadges(mesEl, { tpsEl, badge, existingGroup }) {
+    if (settings.positionAnchor !== 'content') {
+      mountAtToken(mesEl, { tpsEl, badge, existingGroup, side: settings.positionSide });
+      return;
+    }
+
+    const mount = resolveContentMount(mesEl, settings.positionSide);
+    if (!mount) {
+      mountAtToken(mesEl, { tpsEl, badge, existingGroup, side: 'bottom' });
+      return;
+    }
+
+    const nodes = [tpsEl, badge].filter(Boolean);
+    const group = ensureGroup(existingGroup, `${GROUP_CLASS} wc-pos-content-${settings.positionSide}`, nodes);
+    if (group.style.top) group.style.top = '';
+
+    const { target, insert } = mount;
+    if (insert === 'before') {
+      if (target.previousElementSibling !== group) target.before(group);
+    } else if (insert === 'after') {
+      if (target.nextElementSibling !== group) target.after(group);
+    } else if (group.parentElement !== target || target.lastElementChild !== group) {
+      target.append(group);
+    }
+  }
+
   function renderMessageCounter(mesEl) {
     if (!(mesEl instanceof HTMLElement) || !mesEl.matches('.mes')) return;
     const existingCounter = mesEl.querySelector(`.${COUNTER_CLASS}`);
     const existingTps = mesEl.querySelector(`.${TPS_CLASS}`);
+    const existingGroup = mesEl.querySelector(`.${GROUP_CLASS}`);
 
-    if (!settings.enabled || mesEl.classList.contains('smallSysMes')) {
+    const clearRendered = () => {
       existingCounter?.remove();
       existingTps?.remove();
+      existingGroup?.remove();
+    };
+
+    if (!settings.enabled || mesEl.classList.contains('smallSysMes')) {
+      clearRendered();
       return;
     }
 
     const mesId = messageIdFromEl(mesEl);
     if (mesId < 0) {
-      existingCounter?.remove();
-      existingTps?.remove();
+      clearRendered();
       return;
     }
 
     const live = readLiveMessage(mesId, mesEl);
     if (!live) {
-      existingCounter?.remove();
-      existingTps?.remove();
+      clearRendered();
       return;
     }
 
     if ((live.isUser && !settings.showUser) || (!live.isUser && !settings.showAi)) {
-      existingCounter?.remove();
-      existingTps?.remove();
+      clearRendered();
       return;
     }
 
-    const avatarWrapper = mesEl.querySelector('.mesAvatarWrapper');
-    if (!avatarWrapper) return;
+    const tokenElForTps = mesEl.querySelector('.tokenCounterDisplay');
 
-    const tokenEl = avatarWrapper.querySelector('.tokenCounterDisplay');
-
-    // 1. Render optional TPS line directly beneath native token count (t).
-    const tpsInfo = resolveMessageTps(mesId, live, tokenEl);
+    // 1. Prepare optional TPS element.
+    const tpsInfo = resolveMessageTps(mesId, live, tokenElForTps);
     let tpsEl = existingTps;
     if (tpsInfo) {
       if (!tpsEl) {
         tpsEl = document.createElement('div');
         tpsEl.className = TPS_CLASS;
-      }
-      if (tokenEl) {
-        if (tokenEl.nextElementSibling !== tpsEl) tokenEl.after(tpsEl);
-      } else if (tpsEl.parentElement !== avatarWrapper) {
-        avatarWrapper.append(tpsEl);
       }
 
       const tpsText = formatTpsBadge(tpsInfo.tps);
@@ -455,7 +630,7 @@ function init() {
       tpsEl = null;
     }
 
-    // 2. Render word count beneath TPS (or directly beneath t when TPS is off/absent).
+    // 2. Prepare word count badge element.
     const analysis = analyzeMessage(live.rawMes, {
       reasoning: live.reasoning,
       isUser: live.isUser,
@@ -467,13 +642,6 @@ function init() {
     if (!badge) {
       badge = document.createElement('div');
       badge.className = COUNTER_CLASS;
-    }
-
-    const anchor = tpsEl ?? tokenEl;
-    if (anchor) {
-      if (anchor.nextElementSibling !== badge) anchor.after(badge);
-    } else if (badge.parentElement !== avatarWrapper) {
-      avatarWrapper.append(badge);
     }
 
     const text = formatCompactBadge(analysis.primary.count);
@@ -499,6 +667,9 @@ function init() {
         badge.setAttribute('aria-label', aiTooltip);
       }
     }
+
+    // 3. Mount TPS & word count badge into selected position.
+    mountBadges(mesEl, { tpsEl, badge, existingGroup });
 
     if (popover.isOpen() && popover.getKey() === `mes:${mesId}`) {
       if (live.isUser) {
@@ -689,7 +860,7 @@ function init() {
     chatObserver = new MutationObserver(records => {
       const toRefresh = new Set();
       for (const record of records) {
-        if (record.target instanceof Element && record.target.closest(`.${COUNTER_CLASS}, .${TPS_CLASS}`)) {
+        if (record.target instanceof Element && record.target.closest(`.${GROUP_CLASS}, .${COUNTER_CLASS}, .${TPS_CLASS}`)) {
           continue;
         }
         if (record.type === 'attributes') {
@@ -700,7 +871,7 @@ function init() {
         }
         for (const node of record.addedNodes) {
           if (!(node instanceof Element)) continue;
-          if (node.classList.contains(COUNTER_CLASS) || node.classList.contains(TPS_CLASS)) continue;
+          if (node.classList.contains(GROUP_CLASS) || node.classList.contains(COUNTER_CLASS) || node.classList.contains(TPS_CLASS)) continue;
           if (node.matches('.mes')) toRefresh.add(node);
           node.querySelectorAll?.('.mes').forEach(m => toRefresh.add(m));
           if (node.classList.contains('edit_textarea') || node.classList.contains('reasoning_edit_textarea')) {
@@ -710,6 +881,7 @@ function init() {
         }
         for (const node of record.removedNodes) {
           if (!(node instanceof Element)) continue;
+          if (node.classList.contains(GROUP_CLASS) || node.classList.contains(COUNTER_CLASS) || node.classList.contains(TPS_CLASS)) continue;
           if (node.classList.contains('edit_textarea') || node.classList.contains('reasoning_edit_textarea')) {
             const mes = record.target instanceof Element ? record.target.closest('.mes') : null;
             if (mes) toRefresh.add(mes);
